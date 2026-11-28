@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Urithiru Roadmap</title>
+<meta name="description" content="Plan for giving each project's container the right toolchain: a reproducible base, runtimes through mise, system packages from a small spec, and a CLI and MCP server any agent can use.">
+<style>
+:root {
+  --bg: #fbfaf7; --surface: #ffffff; --surface-2: #f3f1ec; --text: #1d1c1a; --muted: #6b6760;
+  --border: #e4e0d8; --accent: #2f6fb3; --done: #1f7a4d; --done-bg: #e3f3ea; --code-bg: #f1eee8;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #151514; --surface: #1d1d1b; --surface-2: #252522; --text: #ebe8e2; --muted: #a19c93;
+    --border: #34332f; --accent: #7fb0e6; --done: #6fd09c; --done-bg: #17301f; --code-bg: #262521;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #151514; --surface: #1d1d1b; --surface-2: #252522; --text: #ebe8e2; --muted: #a19c93;
+  --border: #34332f; --accent: #7fb0e6; --done: #6fd09c; --done-bg: #17301f; --code-bg: #262521;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 40px 16px 64px; }
+h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 6px; }
+h2 { font-size: 1.3rem; margin: 40px 0 10px; padding-top: 12px; border-top: 1px solid var(--border); }
+p, li { max-width: 72ch; }
+.meta { color: var(--muted); font-size: 0.9rem; margin: 0 0 24px; }
+a { color: var(--accent); }
+code { font-family: ui-monospace, Menlo, monospace; font-size: 0.88em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+.phase { background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 10px; padding: 12px 18px; margin: 14px 0; }
+.phase.done { border-left-color: var(--done); }
+.phase h3 { margin: 4px 0 6px; font-size: 1.05rem; }
+.phase .label { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; }
+.phase.done .label { color: var(--done); }
+.phase p.done-when { font-size: 0.92rem; color: var(--muted); margin-bottom: 4px; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; min-width: 560px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+th { background: var(--surface-2); }
+tr:last-child td { border-bottom: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Urithiru roadmap</h1>
+<p class="meta">28 November 2026 · from the toolchain discussion in Syl (<code>docs/toolchains.html</code> there)</p>
+
+<p>The goal is a container that has the right toolchain for whatever project it holds, for any agent: Syl running alone, or Claude Code, Codex and others hosted by Bondsmith. Three principles shape the plan:</p>
+<ul>
+  <li><strong>Read what the project already declares.</strong> Use its version files and <code>devcontainer.json</code> rather than a format of our own.</li>
+  <li><strong>Install everything from pinned, checksummed packages.</strong> Run scripts only through the caller's trust prompt.</li>
+  <li><strong>Never block the agent.</strong> It can install what it needs right away, and making the change permanent goes through review.</li>
+</ul>
+
+<h2>Decisions</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Question</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>Where the spec lives</td><td>Runtimes come from the project's own files (<code>mise.toml</code>, <code>.tool-versions</code>, <code>.nvmrc</code>, <code>.python-version</code>, <code>rust-toolchain.toml</code>, <code>go.mod</code>). System packages come from a small list the caller passes in (Syl keeps it in <code>.syl/config.toml</code>). A repo's <code>devcontainer.json</code> wins where present.</td></tr>
+<tr><td>How runtimes are installed</td><td>Through mise, into one volume shared by every project. The volume is mounted <strong>read-only</strong> into agent containers and written only by a short-lived installer container, so one project can't tamper with another's binaries. Building runtimes into an image is optional, for CI, sharing or working offline.</td></tr>
+<tr><td>Base image</td><td>Debian family, because the prebuilt binaries mise downloads need glibc and apt is the system-package format. Move from the Ubuntu devcontainers base to <code>debian:bookworm-slim</code>.</td></tr>
+<tr><td>Agent autonomy</td><td>Installing right away needs no approval. Writing a change back into the spec is shown to the user as a diff to accept.</td></tr>
+<tr><td>Packaging</td><td>A library, a CLI with JSON output, and an MCP server, all in this repo. Syl and Bondsmith depend on the library.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Phases</h2>
+
+<div class="phase done">
+<div class="label">Phase 0 · done</div>
+<h3>Extraction from Syl</h3>
+<p>Moved Syl's container layer here. Everything specific to one caller is now a <code>Profile</code>: name prefix, images, first-start setup, extra mounts, environment, after-start commands, options label, marker file and legacy name. Syl's tool install, its read-only <code>.syl</code> mount and its SSH and git setup now live in Syl.</p>
+</div>
+
+<div class="phase">
+<div class="label">Phase 1</div>
+<h3>A reproducible base</h3>
+<ul>
+  <li>A checked-in Containerfile on <code>debian:bookworm-slim</code>, with git, curl, ca-certificates, build-essential, pkg-config, python3 and mise. Callers layer their own tools on top, as Syl does with ripgrep, jq and yq.</li>
+  <li>Build it with <code>podman build</code>, replacing the <code>podman commit</code> of a hand-configured container. Tag each image with a hash of its inputs (Containerfile, caller layer, architecture), so an image is rebuilt exactly when something changed.</li>
+  <li>Build for both arm64 and amd64, and test on both. Apple Silicon's Podman VM is arm64, and Syl's current setup downloads an amd64 <code>yq</code> there.</li>
+</ul>
+<p class="done-when">Done when a first start on a fresh machine builds the same image from the same inputs on both architectures, and network-off mode works once that image exists.</p>
+</div>
+
+<div class="phase">
+<div class="label">Phase 2</div>
+<h3>Runtimes through mise</h3>
+<ul>
+  <li>Read the project's version files and resolve them into a list of tools and versions, with <code>urithiru env show</code> to print it.</li>
+  <li>An installer container that mounts the shared <code>urithiru-mise</code> volume read-write and runs <code>mise install</code>. Agent containers mount the same volume read-only, with mise's shims on <code>PATH</code>.</li>
+  <li><code>urithiru env prune</code> removes versions no known project uses.</li>
+  <li>Check whether mise's lockfile can pin exact patch versions, so <code>node = "20"</code> resolves to the same release on every machine.</li>
+</ul>
+<p class="done-when">Done when a Node, a Python and a Go project each get their declared versions with no image rebuild, and a second project asking for the same Node version downloads nothing.</p>
+</div>
+
+<div class="phase">
+<div class="label">Phase 3</div>
+<h3>System packages and devcontainer.json</h3>
+<ul>
+  <li>An apt package list from the caller, built as one thin layer over the base and tagged <code>hash(base digest, package list, arch)</code>. This is the tagging scheme OpenHands uses.</li>
+  <li>When <code>devcontainer.json</code> is present, use its <code>image</code> (or build its Dockerfile) as the base. Its Features and lifecycle commands are scripts, so Urithiru reports them as needing trust, and the caller asks the user before they run.</li>
+  <li>Check that common Features work on bookworm-slim, and document the ones that don't.</li>
+</ul>
+<p class="done-when">Done when a project needing <code>libpq-dev</code> and <code>protobuf-compiler</code> builds with one line of config, and a repo with a typical <code>devcontainer.json</code> works without changes.</p>
+</div>
+
+<div class="phase">
+<div class="label">Phase 4</div>
+<h3>CLI and MCP server</h3>
+<ul>
+  <li>A <code>urithiru</code> binary with <code>start</code>, <code>exec</code>, <code>env show</code>, <code>env build</code>, <code>env add</code>, <code>env prune</code> and <code>stop</code>. Each supports <code>--json</code>, so harnesses in any language can drive it.</li>
+  <li><code>urithiru mcp</code>: an MCP server with <code>env_show</code> and <code>env_add</code>. Bondsmith passes it to every agent through ACP's <code>session/new</code> <code>mcpServers</code>, so Claude Code or Codex can install a tool mid-session through the same read-only path.</li>
+  <li><code>env_add</code> installs right away and returns a proposed spec change (a diff to <code>mise.toml</code> or the package list) for the caller to show the user.</li>
+</ul>
+<p class="done-when">Done when an agent that isn't Syl can ask for <code>protoc</code> mid-session, get it within seconds, and leave behind a reviewable change to the spec.</p>
+</div>
+
+<div class="phase">
+<div class="label">Phase 5</div>
+<h3>Baking, export and checking an environment</h3>
+<ul>
+  <li><strong>Baking:</strong> build runtimes into the image, then save it to a tarball or push it to a registry. This is for CI, teammates and working offline.</li>
+  <li><strong>Checking:</strong> <code>urithiru env check -- &lt;command&gt;</code> runs a project's build or test command and tells environment failures apart from code failures where it can (a missing binary, missing headers, a linker error). An agent-assisted setup loop, like a Syl subagent, uses it to verify what it proposes.</li>
+</ul>
+</div>
+
+<h2>Open questions</h2>
+<ul>
+  <li>How mature mise's lockfile is, and whether it covers every backend we rely on.</li>
+  <li>Whether Podman's <code>--mount type=image</code> is read-only by default on the versions we support, since it could attach toolchain images without a volume.</li>
+  <li>How a caller's tool layer should be described: a Containerfile fragment, or a package list like the system packages.</li>
+</ul>
+</main>
+</body>
+</html>
