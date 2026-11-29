@@ -1,6 +1,6 @@
 # Urithiru
 
-Per-project Podman containers for coding agents.
+Per-project Podman or Docker containers for coding agents.
 
 Urithiru starts, resumes and removes one container per project and runs commands in it, with timeouts, cancellation that really stops what a command started, memory and CPU sizing, and out-of-memory detection. It knows nothing about agents, models or terminals, so any agent harness can use it.
 
@@ -52,11 +52,19 @@ println!("{}", out.stdout);
 
 - Each command gets `URITHIRU_EXEC=<tag>` in its environment. On a timeout or cancel, every process in the container with that tag is killed, including ones that left the command's process group (`setsid`, test harnesses, background servers). Each command also runs under `timeout -s KILL` in the container as a backstop.
 - stdout and stderr are drained together, so a chatty command can't deadlock on a full pipe.
-- `memory = "auto"` gives the container 75% of what Podman has (its VM's, on macOS), and `CARGO_BUILD_JOBS`, `MAKEFLAGS` and `CMAKE_BUILD_PARALLEL_LEVEL` are set so parallel builds fit in that memory.
+- `memory = "auto"` gives the container 75% of what the engine has (its VM's, on macOS), and `CARGO_BUILD_JOBS`, `MAKEFLAGS` and `CMAKE_BUILD_PARALLEL_LEVEL` are set so parallel builds fit in that memory.
+
+## Engines
+
+Urithiru drives Podman or Docker through their command lines. Docker covers OrbStack, Colima and Rancher Desktop too, since they provide a `docker` command. Without a choice, it uses `URITHIRU_ENGINE` (`podman` or `docker`) if set, else whichever of Podman and Docker is running, checked in that order. Callers can pick one with `Container::with_engine`.
+
+Rootless Podman is the best sandbox: root in the container is your own user on the host. Rootless Docker is the same. Docker Desktop and OrbStack run containers in a VM, which is also fine.
+
+Rootful Docker on Linux is not. Files the agent writes in the project end up owned by root, and escaping the container gives root on the host. Urithiru says so when it starts a container there. Running as your own uid instead is planned; see the roadmap.
 
 ## Requirements
 
-Podman 4 or later. On macOS and Windows, a running `podman machine`.
+Podman 4 or later, or Docker 20.10 or later. On macOS and Windows, a running `podman machine` or Docker Desktop (or OrbStack, Colima).
 
 ## License
 

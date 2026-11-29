@@ -68,6 +68,7 @@ tr:last-child td { border-bottom: none; }
 <tr><td>How runtimes are installed</td><td>Through mise, into one volume shared by every project. The volume is mounted <strong>read-only</strong> into agent containers and written only by a short-lived installer container, so one project can't tamper with another's binaries. Building runtimes into an image is optional, for CI, sharing or working offline.</td></tr>
 <tr><td>Base image</td><td>Debian family, because the prebuilt binaries mise downloads need glibc and apt is the system-package format. Move from the Ubuntu devcontainers base to <code>debian:bookworm-slim</code>.</td></tr>
 <tr><td>Agent autonomy</td><td>Installing right away needs no approval. Writing a change back into the spec is shown to the user as a diff to accept.</td></tr>
+<tr><td>Container engine</td><td>Podman or Docker, through their command lines. Unless the caller picks one, the first that is running is used. Rootful Docker on Linux gets a warning, because files written in the project end up owned by root and the sandbox is weaker.</td></tr>
 <tr><td>Packaging</td><td>A library, a CLI with JSON output, and an MCP server, all in this repo. Syl and Bondsmith depend on the library.</td></tr>
 </tbody>
 </table>
@@ -78,7 +79,7 @@ tr:last-child td { border-bottom: none; }
 <div class="phase done">
 <div class="label">Phase 0 · done</div>
 <h3>Extraction from Syl</h3>
-<p>Moved Syl's container layer here. Everything specific to one caller is now a <code>Profile</code>: name prefix, images, first-start setup, extra mounts, environment, after-start commands, options label, marker file and legacy name. Syl's tool install, its read-only <code>.syl</code> mount and its SSH and git setup now live in Syl.</p>
+<p>Moved Syl's container layer here, then added Docker alongside Podman. Everything specific to one caller is now a <code>Profile</code>: name prefix, images, first-start setup, extra mounts, environment, after-start commands, options label, marker file and legacy name. Syl's tool install, its read-only <code>.syl</code> mount and its SSH and git setup now live in Syl.</p>
 </div>
 
 <div class="phase">
@@ -87,9 +88,10 @@ tr:last-child td { border-bottom: none; }
 <ul>
   <li>A checked-in Containerfile on <code>debian:bookworm-slim</code>, with git, curl, ca-certificates, build-essential, pkg-config, python3 and mise. Callers layer their own tools on top, as Syl does with ripgrep, jq and yq.</li>
   <li>Build it with <code>podman build</code>, replacing the <code>podman commit</code> of a hand-configured container. Tag each image with a hash of its inputs (Containerfile, caller layer, architecture), so an image is rebuilt exactly when something changed.</li>
+  <li>Run as the host user's uid and gid under rootful Docker on Linux, so files in the project stay yours. Setup runs as root at build time, and tools go outside <code>/root</code> so that user can run them.</li>
   <li>Build for both arm64 and amd64, and test on both. Apple Silicon's Podman VM is arm64, and Syl's current setup downloads an amd64 <code>yq</code> there.</li>
 </ul>
-<p class="done-when">Done when a first start on a fresh machine builds the same image from the same inputs on both architectures, and network-off mode works once that image exists.</p>
+<p class="done-when">Done when a first start on a fresh machine builds the same image from the same inputs on both architectures and both engines, and network-off mode works once that image exists.</p>
 </div>
 
 <div class="phase">
@@ -138,7 +140,7 @@ tr:last-child td { border-bottom: none; }
 <h2>Open questions</h2>
 <ul>
   <li>How mature mise's lockfile is, and whether it covers every backend we rely on.</li>
-  <li>Whether Podman's <code>--mount type=image</code> is read-only by default on the versions we support, since it could attach toolchain images without a volume.</li>
+  <li>Whether <code>--mount type=image</code> is read-only by default on the Podman and Docker versions we support, since it could attach toolchain images without a volume.</li>
   <li>How a caller's tool layer should be described: a Containerfile fragment, or a package list like the system packages.</li>
 </ul>
 </main>

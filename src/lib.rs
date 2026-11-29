@@ -1,5 +1,5 @@
-//! Podman containers for coding agents: one per project, started, resumed
-//! and removed here, with commands run in them.
+//! Podman or Docker containers for coding agents: one per project, started,
+//! resumed and removed here, with commands run in them.
 //!
 //! This crate knows nothing about agents, models or terminals, so any agent
 //! harness can use it. What differs between callers (names, images, extra
@@ -17,6 +17,85 @@ pub const DEFAULT_BASE_IMAGE: &str = "mcr.microsoft.com/devcontainers/base:ubunt
 
 /// Where the project is mounted inside the container.
 pub const WORKDIR: &str = "/workspace";
+
+/// The container engine the commands go to. Their command lines agree on
+/// almost everything Urithiru uses; [`Engine`]'s methods hold the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Podman,
+    Docker,
+}
+
+impl Engine {
+    /// The command, as found on `PATH`. Docker also covers OrbStack, Colima
+    /// and Rancher Desktop, which provide a `docker` command.
+    pub fn binary(self) -> &'static str {
+        match self {
+            Engine::Podman => "podman",
+            Engine::Docker => "docker",
+        }
+    }
+
+    /// `"podman"`, `"docker"`; anything else (`"auto"`, `""`) is `None`.
+    pub fn parse(s: &str) -> Option<Engine> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "podman" => Some(Engine::Podman),
+            "docker" => Some(Engine::Docker),
+            _ => None,
+        }
+    }
+
+    /// The engine to use when none is chosen: `URITHIRU_ENGINE` if set,
+    /// else the first of Podman and Docker that is running, else the first
+    /// installed (so its own error says what to start), else Podman.
+    /// Worked out once per process.
+    pub fn detect() -> Engine {
+        static DETECTED: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
+        *DETECTED.get_or_init(|| {
+            if let Some(e) = std::env::var("URITHIRU_ENGINE").ok().as_deref().and_then(Engine::parse) {
+                return e;
+            }
+            let all = [Engine::Podman, Engine::Docker];
+            let probe = |e: Engine, args: &[&str]| {
+                Command::new(e.binary())
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            all.into_iter()
+                .find(|&e| probe(e, &["info"]))
+                .or_else(|| all.into_iter().find(|&e| probe(e, &["--version"])))
+                .unwrap_or(Engine::Podman)
+        })
+    }
+
+    /// `info` format printing the memory in bytes and the CPUs the engine
+    /// has: its VM's on macOS and Windows, the host's on Linux.
+    fn capacity_format(self) -> &'static str {
+        match self {
+            Engine::Podman => "{{.Host.MemTotal}} {{.Host.CPUs}}",
+            Engine::Docker => "{{.MemTotal}} {{.NCPU}}",
+        }
+    }
+
+    /// `stats --no-stream` arguments printing JSON. Podman prints an array;
+    /// Docker prints one object per line.
+    fn stats_format(self) -> &'static str {
+        match self {
+            Engine::Podman => "json",
+            Engine::Docker => "{{json .}}",
+        }
+    }
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.binary())
+    }
+}
 
 /// The `timeout` argument that bounds a command inside the container: a
 /// little past the host's own limit, so the host normally reports it first.
@@ -155,7 +234,7 @@ pub enum ExecError {
 impl std::fmt::Display for ExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExecError::Spawn(e) => write!(f, "failed to spawn podman exec: {e}"),
+            ExecError::Spawn(e) => write!(f, "failed to start the container engine: {e}"),
             ExecError::Wait(e) => write!(f, "process wait failed: {e}"),
             ExecError::TimedOut(d) => write!(f, "command timed out after {}s", d.as_secs()),
             ExecError::Cancelled => write!(f, "cancelled by user"),
@@ -165,7 +244,7 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
-/// CPU and memory snapshot from `podman stats`.
+/// CPU and memory snapshot from `stats`.
 #[derive(Debug, Clone, Default)]
 pub struct ContainerStats {
     pub cpu_percent: f64,
@@ -179,7 +258,10 @@ pub struct Container {
     name: String,
     project_dir: PathBuf,
     profile: std::sync::Arc<Profile>,
-    podman: PathBuf,
+    /// The engine chosen, or `None` for [`Engine::detect`].
+    engine: Option<Engine>,
+    /// Its command, when not the usual one on `PATH`.
+    bin: Option<PathBuf>,
     /// Where the project is mounted inside the container.
     workdir: String,
     options: ContainerOptions,
@@ -375,7 +457,8 @@ impl Container {
             name: name_for(&profile.name_prefix, &dir),
             profile: std::sync::Arc::new(profile),
             project_dir: dir,
-            podman: PathBuf::from("podman"),
+            engine: None,
+            bin: None,
             workdir: WORKDIR.to_string(),
             options: ContainerOptions::default(),
             lifecycle: Default::default(),
@@ -391,18 +474,18 @@ impl Container {
         self
     }
 
-    /// The memory, CPUs and build jobs the container gets. Asks podman for
-    /// its memory and CPUs the first time.
+    /// The memory, CPUs and build jobs the container gets. Asks the engine
+    /// for its memory and CPUs the first time.
     pub fn resources(&self) -> Resources {
-        *self.resources.get_or_init(|| Resources::plan(&self.options, self.podman_capacity()))
+        *self.resources.get_or_init(|| Resources::plan(&self.options, self.engine_capacity()))
     }
 
-    /// podman's memory in bytes and CPUs: the VM's on macOS and Windows,
-    /// the host's on Linux.
-    fn podman_capacity(&self) -> Option<(u64, u32)> {
+    /// The engine's memory in bytes and CPUs: its VM's on macOS and
+    /// Windows, the host's on Linux.
+    fn engine_capacity(&self) -> Option<(u64, u32)> {
         let out = self
-            .podman()
-            .args(["info", "--format", "{{.Host.MemTotal}} {{.Host.CPUs}}"])
+            .cmd()
+            .args(["info", "--format", self.engine().capacity_format()])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -423,7 +506,7 @@ impl Container {
     /// from before options were recorded counts as having the defaults.
     fn options_changed(&self) -> bool {
         let Ok(out) = self
-            .podman()
+            .cmd()
             .args(["inspect", "--format", &format!("{{{{index .Config.Labels \"{}\"}}}}", self.profile.options_label), &self.name])
             .output()
         else {
@@ -469,10 +552,53 @@ impl Container {
         }
     }
 
-    /// Use a different `podman` binary (tests use a stand-in script).
-    pub fn with_podman(mut self, bin: impl Into<PathBuf>) -> Self {
-        self.podman = bin.into();
+    /// Use this engine instead of detecting one.
+    pub fn with_engine(mut self, engine: Engine) -> Self {
+        self.engine = Some(engine);
         self
+    }
+
+    /// Use this engine through a command other than the one on `PATH`
+    /// (tests use a stand-in script).
+    pub fn with_engine_binary(mut self, engine: Engine, bin: impl Into<PathBuf>) -> Self {
+        self.engine = Some(engine);
+        self.bin = Some(bin.into());
+        self
+    }
+
+    /// Podman through a command other than the one on `PATH`.
+    pub fn with_podman(self, bin: impl Into<PathBuf>) -> Self {
+        self.with_engine_binary(Engine::Podman, bin)
+    }
+
+    /// The engine commands go to.
+    pub fn engine(&self) -> Engine {
+        self.engine.unwrap_or_else(Engine::detect)
+    }
+
+    /// A warning when the engine is rootful Docker on Linux, where root in
+    /// the container is root on the host: files the agent writes in the
+    /// project are owned by root, and escaping the container gives root.
+    /// Rootless Podman and Docker map root to your own user instead, and
+    /// Docker Desktop and OrbStack run containers in a VM.
+    pub fn engine_warning(&self) -> Option<String> {
+        if !cfg!(target_os = "linux") || self.engine() != Engine::Docker {
+            return None;
+        }
+        let out = self.cmd().args(["info", "--format", "{{.SecurityOptions}}"]).output().ok()?;
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).contains("rootless") {
+            return None;
+        }
+        Some(
+            "Docker is running as root, so files the agent creates in the project will be \
+             owned by root, and the container is a weaker sandbox (escaping it gives root on \
+             this machine). Rootless Docker or Podman avoid both."
+                .to_string(),
+        )
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.bin.clone().unwrap_or_else(|| self.engine().binary().into())
     }
 
     pub fn name(&self) -> &str {
@@ -487,8 +613,12 @@ impl Container {
         &self.profile
     }
 
-    fn podman(&self) -> Command {
-        Command::new(&self.podman)
+    fn cmd(&self) -> Command {
+        Command::new(self.bin())
+    }
+
+    fn async_cmd(&self) -> tokio::process::Command {
+        tokio::process::Command::new(self.bin())
     }
 
     // -----------------------------------------------------------------------
@@ -512,20 +642,20 @@ impl Container {
 
     fn inspect_id(&self) -> anyhow::Result<String> {
         let out = self
-            .podman()
+            .cmd()
             .args(["inspect", "--format", "{{.Id}}", &self.name])
             .output()?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
-            anyhow::bail!("podman inspect failed: {}", String::from_utf8_lossy(&out.stderr))
+            anyhow::bail!("{} inspect failed: {}", self.engine(), String::from_utf8_lossy(&out.stderr))
         }
     }
 
     /// Whether the container is running.
     pub fn alive(&self) -> bool {
         match self
-            .podman()
+            .cmd()
             .args(["inspect", "-f", "{{.State.Running}}", &self.name])
             .output()
         {
@@ -536,31 +666,32 @@ impl Container {
 
     fn baked_image_exists(&self) -> bool {
         matches!(
-            self.podman().args(["image", "exists", &self.profile.baked_image]).output(),
+            self.cmd().args(["image", "inspect", "--format", "{{.Id}}", &self.profile.baked_image]).output(),
             Ok(o) if o.status.success()
         )
     }
 
     fn workspace_mounted(&self) -> bool {
         matches!(
-            self.podman()
+            self.cmd()
                 .args(["exec", &self.name, "mountpoint", "-q", WORKDIR])
                 .output(),
             Ok(o) if o.status.success()
         )
     }
 
-    /// Run podman for its effect. Its stdout (container ids, names) is
+    /// Run the engine for its effect. Its stdout (container ids, names) is
     /// discarded: a caller's stdout may carry an answer or protocol messages
     /// (an ACP agent's does), and a stray line would corrupt it. Its stderr
     /// goes into the error.
-    fn run_podman(&self, args: &[&str]) -> anyhow::Result<()> {
-        let out = self.podman().args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
+    fn run_engine(&self, args: &[&str]) -> anyhow::Result<()> {
+        let out = self.cmd().args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
         if out.status.success() {
             Ok(())
         } else {
             anyhow::bail!(
-                "podman {} failed (exit {}): {}",
+                "{} {} failed (exit {}): {}",
+                self.engine(),
                 args.first().copied().unwrap_or(""),
                 out.status.code().unwrap_or(-1),
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -590,7 +721,7 @@ impl Container {
         }
         if saved_id.is_some() && saved_id == live_id && !options_changed {
             progress("Resuming container...");
-            let _ = self.run_podman(&["start", &self.name]);
+            let _ = self.run_engine(&["start", &self.name]);
             self.run_after_start();
             if !self.workspace_mounted() {
                 progress("Workspace bind mount lost after warm start — rebuilding container...");
@@ -627,9 +758,9 @@ impl Container {
 
     /// Remove the container; `hard` also removes the baked image.
     pub fn remove(&self, hard: bool) {
-        let _ = self.podman().args(["rm", "-f", &self.name]).output();
+        let _ = self.cmd().args(["rm", "-f", &self.name]).output();
         if hard {
-            let _ = self.podman().args(["rmi", "-f", &self.profile.baked_image]).output();
+            let _ = self.cmd().args(["rmi", "-f", &self.profile.baked_image]).output();
         }
     }
 
@@ -640,7 +771,7 @@ impl Container {
             return;
         };
         let Ok(out) = self
-            .podman()
+            .cmd()
             .args([
                 "inspect",
                 "--format",
@@ -656,11 +787,11 @@ impl Container {
         }
         let source = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !source.is_empty() && Path::new(&source) == self.project_dir {
-            let _ = self.podman().args(["rm", "-f", legacy]).output();
+            let _ = self.cmd().args(["rm", "-f", legacy]).output();
         }
     }
 
-    /// The `podman run` arguments that start the container from `image`.
+    /// The `run` arguments that start the container from `image`.
     fn run_args(&self, image: &str) -> Vec<String> {
         let p = &self.profile;
         let res = self.resources();
@@ -702,6 +833,9 @@ impl Container {
         let image = if has_bake { &p.baked_image } else { &p.base_image };
 
         progress(&format!("Starting a container for {}", self.project_dir.to_string_lossy()));
+        if let Some(w) = self.engine_warning() {
+            progress(&format!("Warning: {w}"));
+        }
         if has_bake {
             progress(&format!("Using the {} image — skipping setup.", p.baked_image));
         }
@@ -711,7 +845,7 @@ impl Container {
             let _ = std::fs::create_dir_all(&m.host);
         }
         let args = self.run_args(image);
-        self.run_podman(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.run_engine(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
 
         self.run_after_start();
 
@@ -720,7 +854,7 @@ impl Container {
             self.exec_raw(p.setup.as_deref().unwrap_or_default())
                 .map_err(|e| anyhow::anyhow!("setup failed: {e}"))?;
             progress("Saving the image for fast restarts...");
-            self.run_podman(&["commit", &self.name, &p.baked_image])?;
+            self.run_engine(&["commit", &self.name, &p.baked_image])?;
             progress(&format!("Image saved as {}.", p.baked_image));
         }
         Ok(())
@@ -740,7 +874,7 @@ impl Container {
 
     /// Run `cmd` with `/bin/bash -c` in the container, blocking.
     pub fn exec_sync(&self, cmd: &str) -> std::io::Result<ExecOutput> {
-        let mut c = self.podman();
+        let mut c = self.cmd();
         c.arg("exec");
         for e in self.resources().job_env() {
             c.arg("--env").arg(e);
@@ -762,7 +896,7 @@ impl Container {
     /// Run a program (not a shell string) in the container with extra
     /// environment variables, returning raw output bytes.
     pub fn exec_program(&self, env: &[(&str, &str)], argv: &[&str]) -> std::io::Result<Output> {
-        let mut cmd = self.podman();
+        let mut cmd = self.cmd();
         cmd.arg("exec");
         for (k, v) in env {
             cmd.arg("--env").arg(format!("{k}={v}"));
@@ -828,12 +962,12 @@ impl Container {
     }
 
     /// A long-running process in the container that talks over its stdin
-    /// and stdout (an MCP server): `podman exec -i` with these environment
+    /// and stdout (an MCP server): `exec -i` with these environment
     /// variables, in the project directory. The caller pipes and spawns it.
     pub fn interactive(&self, argv: &[&str], env: &[(String, String)]) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(&self.podman);
+        let mut cmd = self.async_cmd();
         cmd.arg("exec").arg("-i");
-        // `--env NAME` takes the value from podman's own environment, so a
+        // `--env NAME` takes the value from the engine client's environment, so a
         // token never appears on a command line (`ps` would show it).
         for (k, v) in env {
             cmd.arg("--env").arg(k).env(k, v);
@@ -909,10 +1043,10 @@ impl Container {
         result
     }
 
-    /// `podman exec` with the build-job variables and `URITHIRU_EXEC=<tag>` in
+    /// `exec` with the build-job variables and `URITHIRU_EXEC=<tag>` in
     /// the environment.
     fn tagged_exec(&self, tag: &str) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(&self.podman);
+        let mut cmd = self.async_cmd();
         cmd.arg("exec");
         for e in self.resources().job_env() {
             cmd.arg("--env").arg(e);
@@ -924,7 +1058,7 @@ impl Container {
     /// Kill every process an exec tagged `tag` started. Bounded, so a stuck
     /// podman can't hold up the caller for long.
     async fn kill_tagged(&self, tag: &str) {
-        let run = tokio::process::Command::new(&self.podman)
+        let run = self.async_cmd()
             .args(["exec", &self.name, "/bin/sh", "-c", &kill_tagged_script(tag)])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -936,14 +1070,14 @@ impl Container {
 
     /// Out-of-memory kills in the container since it started.
     fn read_oom_kills(&self) -> Option<u64> {
-        let out = self.podman().args(["exec", &self.name, "/bin/sh", "-c", OOM_EVENTS_CMD]).output().ok()?;
+        let out = self.cmd().args(["exec", &self.name, "/bin/sh", "-c", OOM_EVENTS_CMD]).output().ok()?;
         parse_oom_kills(&String::from_utf8_lossy(&out.stdout))
     }
 
     /// Processes the memory limit killed since the last time this was asked
     /// (or the container started). 0 when that can't be told.
     pub async fn new_oom_kills(&self) -> u64 {
-        let run = tokio::process::Command::new(&self.podman)
+        let run = self.async_cmd()
             .args(["exec", &self.name, "/bin/sh", "-c", OOM_EVENTS_CMD])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -963,45 +1097,57 @@ impl Container {
     // Stats
     // -----------------------------------------------------------------------
 
-    /// CPU and memory use, or None if the container is stopped or podman fails.
+    /// CPU and memory use, or None if the container is stopped or the
+    /// engine fails.
     pub fn stats(&self) -> Option<ContainerStats> {
         let out = self
-            .podman()
-            .args(["stats", "--no-stream", "--format", "json", &self.name])
+            .cmd()
+            .args(["stats", "--no-stream", "--format", self.engine().stats_format(), &self.name])
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let arr: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        let item = arr.get(0)?;
-        let cpu = item["CPUPerc"]
-            .as_str()
-            .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok())
-            .unwrap_or(0.0);
-        // "MemUsage" looks like "123.4MB / 2GB".
-        let mem = item["MemUsage"].as_str().unwrap_or("");
-        let mut parts = mem.split('/');
-        Some(ContainerStats {
-            cpu_percent: cpu,
-            mem_usage_mb: parse_mem_str(parts.next().unwrap_or("")),
-            mem_limit_mb: parse_mem_str(parts.next().unwrap_or("")),
-        })
+        parse_stats(&String::from_utf8_lossy(&out.stdout))
     }
 }
 
+/// `stats` JSON: Podman's array, or Docker's object per line (the first is
+/// used). `MemUsage` looks like `123.4MB / 2GB` or `123.4MiB / 1.9GiB`.
+fn parse_stats(text: &str) -> Option<ContainerStats> {
+    let text = text.trim();
+    let value: serde_json::Value = serde_json::from_str(text)
+        .or_else(|_| serde_json::from_str(text.lines().next().unwrap_or("")))
+        .ok()?;
+    let item = if value.is_array() { value.get(0)? } else { &value };
+    let cpu = item["CPUPerc"]
+        .as_str()
+        .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let mem = item["MemUsage"].as_str().unwrap_or("");
+    let mut parts = mem.split('/');
+    Some(ContainerStats {
+        cpu_percent: cpu,
+        mem_usage_mb: parse_mem_str(parts.next().unwrap_or("")),
+        mem_limit_mb: parse_mem_str(parts.next().unwrap_or("")),
+    })
+}
+
+/// A memory figure from `stats` in MB: Podman's `2GB`, `512kB`, Docker's
+/// `1.9GiB`, `512KiB`, or plain bytes `12B`. 0 when it can't be read.
 fn parse_mem_str(s: &str) -> f64 {
     let s = s.trim();
-    let (n, scale) = if let Some(n) = s.strip_suffix("GB") {
-        (n, 1024.0)
-    } else if let Some(n) = s.strip_suffix("MB") {
-        (n, 1.0)
-    } else if let Some(n) = s.strip_suffix("kB") {
-        (n, 1.0 / 1024.0)
-    } else {
-        return 0.0;
+    let num_end = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let (n, unit) = s.split_at(num_end);
+    let scale = match unit.trim().to_ascii_lowercase().as_str() {
+        "tb" | "tib" => 1024.0 * 1024.0,
+        "gb" | "gib" => 1024.0,
+        "mb" | "mib" => 1.0,
+        "kb" | "kib" => 1.0 / 1024.0,
+        "b" => 1.0 / (1024.0 * 1024.0),
+        _ => return 0.0,
     };
-    n.trim().parse::<f64>().unwrap_or(0.0) * scale
+    n.parse::<f64>().unwrap_or(0.0) * scale
 }
 
 /// Prints the container's cgroup memory events (v2, else v1).
@@ -1018,6 +1164,100 @@ mod tests {
         assert_eq!(parse_mem_str(" 123.5MB "), 123.5);
         assert_eq!(parse_mem_str("512kB"), 0.5);
         assert_eq!(parse_mem_str("?"), 0.0);
+    }
+
+    #[test]
+    fn parses_docker_memory_strings() {
+        assert_eq!(parse_mem_str("1.5GiB"), 1536.0);
+        assert_eq!(parse_mem_str("123.5MiB"), 123.5);
+        assert_eq!(parse_mem_str("512KiB"), 0.5);
+        assert_eq!(parse_mem_str("1048576B"), 1.0);
+        assert_eq!(parse_mem_str("MiB"), 0.0);
+    }
+
+    #[test]
+    fn parses_both_engines_stats() {
+        let podman = r#"[{"CPUPerc":"12.50%","MemUsage":"100MB / 2GB"}]"#;
+        let s = parse_stats(podman).unwrap();
+        assert_eq!((s.cpu_percent, s.mem_usage_mb, s.mem_limit_mb), (12.5, 100.0, 2048.0));
+        let docker = "{\"CPUPerc\":\"3.25%\",\"MemUsage\":\"50MiB / 1GiB\"}\n";
+        let s = parse_stats(docker).unwrap();
+        assert_eq!((s.cpu_percent, s.mem_usage_mb, s.mem_limit_mb), (3.25, 50.0, 1024.0));
+        assert!(parse_stats("").is_none());
+        assert!(parse_stats("[]").is_none());
+    }
+
+    #[test]
+    fn parses_engine_names() {
+        assert_eq!(Engine::parse(" Docker "), Some(Engine::Docker));
+        assert_eq!(Engine::parse("podman"), Some(Engine::Podman));
+        assert_eq!(Engine::parse("auto"), None);
+        assert_eq!(Engine::Docker.to_string(), "docker");
+    }
+
+    /// A stand-in engine: logs each call's arguments to `log` and answers
+    /// the queries a start makes.
+    #[cfg(unix)]
+    fn fake_engine(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("calls.log");
+        let bin = dir.join("engine");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  "info --format {{{{.MemTotal}}}} {{{{.NCPU}}}}") echo "8589934592 4" ;;
+  "info --format {{{{.Host.MemTotal}}}} {{{{.Host.CPUs}}}}") echo "4294967296 2" ;;
+  "info --format {{{{.SecurityOptions}}}}") echo "[name=seccomp,profile=builtin]" ;;
+  "inspect --format {{{{.Id}}}} "*) echo "abc123" ;;
+  "stats --no-stream --format {{{{json .}}}} "*) echo '{{"CPUPerc":"1.00%","MemUsage":"10MiB / 6GiB"}}' ;;
+esac
+exit 0
+"#,
+            log = log.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_gets_its_own_info_image_and_stats_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        let project = dir.path().join("proj");
+        std::fs::create_dir(&project).unwrap();
+        let profile = Profile::new("demo", dir.path().join("marker"));
+        let c = Container::new(&project, profile).with_engine_binary(Engine::Docker, &bin);
+        assert_eq!(c.engine(), Engine::Docker);
+        // 75% of the 8 GiB Docker reports, and its 4 CPUs.
+        assert_eq!(c.resources(), Resources { memory_mb: 6144, cpus: 4, jobs: 4 });
+
+        let mut msgs = Vec::new();
+        let progress = std::cell::RefCell::new(&mut msgs);
+        c.start_or_resume(false, &|m| progress.borrow_mut().push(m.to_string())).unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("image inspect --format {{.Id}} demo-ready:latest"), "{calls}");
+        assert!(!calls.contains("image exists"), "{calls}");
+        assert!(calls.lines().any(|l| l.starts_with("run -d --name demo-")), "{calls}");
+        // Rootful Docker is called out on Linux, where it matters.
+        let warned = msgs.iter().any(|m| m.contains("Docker is running as root"));
+        assert_eq!(warned, cfg!(target_os = "linux"), "{msgs:?}");
+
+        let s = c.stats().unwrap();
+        assert_eq!((s.mem_usage_mb, s.mem_limit_mb), (10.0, 6144.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn podman_keeps_its_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, _) = fake_engine(dir.path());
+        let c = Container::new(dir.path(), Profile::new("demo", dir.path().join("marker"))).with_podman(&bin);
+        assert_eq!(c.engine(), Engine::Podman);
+        assert_eq!(c.resources(), Resources { memory_mb: 3072, cpus: 2, jobs: 2 });
+        assert_eq!(c.engine_warning(), None);
     }
 
     #[test]
