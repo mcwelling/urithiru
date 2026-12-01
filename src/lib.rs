@@ -12,8 +12,13 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-/// Image used when a profile names none.
-pub const DEFAULT_BASE_IMAGE: &str = "mcr.microsoft.com/devcontainers/base:ubuntu";
+/// Urithiru's base image: Debian trixie-slim, packages from a pinned archive
+/// snapshot, and a checksummed mise. Profiles build on it unless they name
+/// another base.
+pub const BASE_CONTAINERFILE: &str = include_str!("../images/base.Containerfile");
+
+/// Repository Urithiru's base image is tagged in: `urithiru-base:<hash>`.
+pub const BASE_REPO: &str = "urithiru-base";
 
 /// Where the project is mounted inside the container.
 pub const WORKDIR: &str = "/workspace";
@@ -81,6 +86,14 @@ impl Engine {
         }
     }
 
+    /// `info` format printing the architecture containers run on.
+    fn arch_format(self) -> &'static str {
+        match self {
+            Engine::Podman => "{{.Host.Arch}}",
+            Engine::Docker => "{{.Architecture}}",
+        }
+    }
+
     /// `stats --no-stream` arguments printing JSON. Podman prints an array;
     /// Docker prints one object per line.
     fn stats_format(self) -> &'static str {
@@ -141,12 +154,15 @@ impl Mount {
 pub struct Profile {
     /// Containers are named `<prefix>-<hash of the project path>`.
     pub name_prefix: String,
-    /// Image the first start runs from.
-    pub base_image: String,
-    /// After the first start runs `setup`, the container is committed as
-    /// this image, and later first starts run from it instead.
-    pub baked_image: String,
-    /// Shell command run once on the base image, before baking.
+    /// Image to build on. `None` (the default) is Urithiru's own base,
+    /// built from [`BASE_CONTAINERFILE`].
+    pub base_image: Option<String>,
+    /// Repository the profile's image is tagged in, as `<repo>:<hash>`.
+    /// The hash covers the base, `setup` and the architecture, so a change
+    /// to any of them builds a new image.
+    pub image_repo: String,
+    /// Shell command (run with bash) that installs the profile's tools. It
+    /// is one `RUN` step of the profile's image, built once and reused.
     pub setup: Option<String>,
     /// Mounted besides the project, in this order (a mount inside
     /// `/workspace` lays over the project's copy).
@@ -171,8 +187,8 @@ impl Profile {
     pub fn new(name_prefix: impl Into<String>, marker: impl Into<PathBuf>) -> Self {
         let name_prefix = name_prefix.into();
         Profile {
-            base_image: DEFAULT_BASE_IMAGE.to_string(),
-            baked_image: format!("{name_prefix}-ready:latest"),
+            base_image: None,
+            image_repo: format!("{name_prefix}-ready"),
             options_label: format!("{name_prefix}.options"),
             name_prefix,
             setup: None,
@@ -188,6 +204,62 @@ impl Profile {
 /// Quote `s` for a POSIX shell.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// First 12 hex characters of SHA-256 over `parts`, each length-prefixed so
+/// no two lists of parts hash alike.
+fn input_hash(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    hex::encode(h.finalize())[..12].to_string()
+}
+
+/// `aarch64` and `x86_64` (Docker's names) as Debian's `arm64` and `amd64`
+/// (Podman's).
+fn normalize_arch(arch: &str) -> String {
+    match arch.trim() {
+        "aarch64" | "arm64" => "arm64".into(),
+        "x86_64" | "amd64" => "amd64".into(),
+        other => other.to_string(),
+    }
+}
+
+/// One image to build: its tag and Containerfile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageStep {
+    pub tag: String,
+    pub containerfile: String,
+}
+
+/// What a profile runs from on `arch`: the image and, in build order, the
+/// images to build if missing. Pure, so the tags can be checked without an
+/// engine.
+pub fn image_plan(profile: &Profile, arch: &str) -> (String, Vec<ImageStep>) {
+    let mut steps = Vec::new();
+    let base = match &profile.base_image {
+        Some(img) => img.clone(),
+        None => {
+            let tag = format!("{BASE_REPO}:{}", input_hash(&["base", BASE_CONTAINERFILE, arch]));
+            steps.push(ImageStep { tag: tag.clone(), containerfile: BASE_CONTAINERFILE.to_string() });
+            tag
+        }
+    };
+    let Some(setup) = &profile.setup else {
+        return (base, steps);
+    };
+    let tag = format!("{}:{}", profile.image_repo, input_hash(&["layer", &base, setup, arch]));
+    // The exec form with a JSON string runs the script exactly as written,
+    // newlines and quotes included.
+    let containerfile = format!(
+        "FROM {base}\nRUN [\"/bin/bash\", \"-c\", {}]\n",
+        serde_json::Value::String(format!("set -e\n{setup}"))
+    );
+    steps.push(ImageStep { tag: tag.clone(), containerfile });
+    (tag, steps)
 }
 
 /// Captured output of a finished command.
@@ -664,11 +736,73 @@ impl Container {
         }
     }
 
-    fn baked_image_exists(&self) -> bool {
+    fn image_exists(&self, tag: &str) -> bool {
         matches!(
-            self.cmd().args(["image", "inspect", "--format", "{{.Id}}", &self.profile.baked_image]).output(),
+            self.cmd().args(["image", "inspect", "--format", "{{.Id}}", tag]).output(),
             Ok(o) if o.status.success()
         )
+    }
+
+    /// The architecture the engine runs containers on, as Debian names it.
+    /// Falls back to this machine's when the engine can't say.
+    pub fn arch(&self) -> String {
+        let reported = self
+            .cmd()
+            .args(["info", "--format", self.engine().arch_format()])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|a| !a.is_empty() && a != "<no value>");
+        normalize_arch(&reported.unwrap_or_else(|| std::env::consts::ARCH.to_string()))
+    }
+
+    /// The image this container runs from (built or not).
+    pub fn image(&self) -> String {
+        image_plan(&self.profile, &self.arch()).0
+    }
+
+    /// Build whatever of the profile's image is missing, and return its tag.
+    /// Images that exist are reused: their tags name their inputs.
+    pub fn build_image(&self, progress: &dyn Fn(&str)) -> anyhow::Result<String> {
+        let (image, steps) = image_plan(&self.profile, &self.arch());
+        for step in steps {
+            if self.image_exists(&step.tag) {
+                continue;
+            }
+            if self.options.network.as_deref() == Some("none") {
+                anyhow::bail!(
+                    "the {} image has to be built, which needs the network, but the container's \
+                     network is \"none\". Start once with the network on, then turn it back off \
+                     (the image is kept).",
+                    step.tag
+                );
+            }
+            progress(&format!("Building the {} image (once; later starts reuse it)...", step.tag));
+            self.build_one(&step)?;
+        }
+        Ok(image)
+    }
+
+    fn build_one(&self, step: &ImageStep) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("Containerfile");
+        std::fs::write(&file, &step.containerfile)?;
+        let out = self
+            .cmd()
+            .arg("build")
+            .args(["-t", &step.tag, "-f"])
+            .arg(&file)
+            .arg(dir.path())
+            .stdin(Stdio::null())
+            .output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = lines[lines.len().saturating_sub(30)..].join("\n");
+        anyhow::bail!("building {} failed (exit {}):\n{tail}", step.tag, out.status.code().unwrap_or(-1))
     }
 
     fn workspace_mounted(&self) -> bool {
@@ -756,11 +890,18 @@ impl Container {
         Ok(true)
     }
 
-    /// Remove the container; `hard` also removes the baked image.
+    /// Remove the container; `hard` also removes the profile's image, so the
+    /// next start builds it again. The image is shared by every project
+    /// using the profile, so it is removed only if no container uses it:
+    /// no `-f`, which on Podman would first remove other projects'
+    /// containers (spec P11).
     pub fn remove(&self, hard: bool) {
         let _ = self.cmd().args(["rm", "-f", &self.name]).output();
         if hard {
-            let _ = self.cmd().args(["rmi", "-f", &self.profile.baked_image]).output();
+            let image = self.image();
+            if self.profile.base_image.as_deref() != Some(image.as_str()) {
+                let _ = self.cmd().args(["rmi", &image]).output();
+            }
         }
     }
 
@@ -819,44 +960,19 @@ impl Container {
     }
 
     fn cold_start(&self, progress: &dyn Fn(&str)) -> anyhow::Result<()> {
-        let p = &self.profile;
-        let has_bake = self.baked_image_exists();
-        let needs_setup = !has_bake && p.setup.is_some();
-        if needs_setup && self.options.network.as_deref() == Some("none") {
-            anyhow::bail!(
-                "the first start runs setup that needs the network, but the container's \
-                 network is \"none\". Start once with the network on, then turn it back \
-                 off (the result is kept in the {} image).",
-                p.baked_image
-            );
-        }
-        let image = if has_bake { &p.baked_image } else { &p.base_image };
-
         progress(&format!("Starting a container for {}", self.project_dir.to_string_lossy()));
         if let Some(w) = self.engine_warning() {
             progress(&format!("Warning: {w}"));
         }
-        if has_bake {
-            progress(&format!("Using the {} image — skipping setup.", p.baked_image));
-        }
+        let image = self.build_image(progress)?;
 
         // A bind mount needs its host side to exist.
-        for m in &p.mounts {
+        for m in &self.profile.mounts {
             let _ = std::fs::create_dir_all(&m.host);
         }
-        let args = self.run_args(image);
+        let args = self.run_args(&image);
         self.run_engine(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-
         self.run_after_start();
-
-        if needs_setup {
-            progress("Running first-start setup...");
-            self.exec_raw(p.setup.as_deref().unwrap_or_default())
-                .map_err(|e| anyhow::anyhow!("setup failed: {e}"))?;
-            progress("Saving the image for fast restarts...");
-            self.run_engine(&["commit", &self.name, &p.baked_image])?;
-            progress(&format!("Image saved as {}.", p.baked_image));
-        }
         Ok(())
     }
 
@@ -1211,10 +1327,15 @@ case "$*" in
   "info --format {{{{.SecurityOptions}}}}") echo "[name=seccomp,profile=builtin]" ;;
   "inspect --format {{{{.Id}}}} "*) echo "abc123" ;;
   "stats --no-stream --format {{{{json .}}}} "*) echo '{{"CPUPerc":"1.00%","MemUsage":"10MiB / 6GiB"}}' ;;
+  "info --format {{{{.Architecture}}}}") echo "aarch64" ;;
+  "info --format {{{{.Host.Arch}}}}") echo "arm64" ;;
+  "image inspect "*) [ -f '{dir}/no-images' ] && exit 1 ;;
+  "build "*) cat "$5" >> '{log}' ;;
 esac
 exit 0
 "#,
-            log = log.display()
+            log = log.display(),
+            dir = dir.display()
         );
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1238,7 +1359,8 @@ exit 0
         let progress = std::cell::RefCell::new(&mut msgs);
         c.start_or_resume(false, &|m| progress.borrow_mut().push(m.to_string())).unwrap();
         let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(calls.contains("image inspect --format {{.Id}} demo-ready:latest"), "{calls}");
+        let base = image_plan(&Profile::new("demo", "/m"), "arm64").0;
+        assert!(calls.contains(&format!("image inspect --format {{{{.Id}}}} {base}")), "{calls}");
         assert!(!calls.contains("image exists"), "{calls}");
         assert!(calls.lines().any(|l| l.starts_with("run -d --name demo-")), "{calls}");
         // Rootful Docker is called out on Linux, where it matters.
@@ -1360,9 +1482,9 @@ exit 0
     #[test]
     fn profile_defaults_follow_the_prefix() {
         let p = Profile::new("demo", "/tmp/marker");
-        assert_eq!(p.baked_image, "demo-ready:latest");
+        assert_eq!(p.image_repo, "demo-ready");
         assert_eq!(p.options_label, "demo.options");
-        assert_eq!(p.base_image, DEFAULT_BASE_IMAGE);
+        assert_eq!(p.base_image, None);
         assert!(name_for("demo", Path::new("/a")).starts_with("demo-"));
         assert_eq!(name_for("demo", Path::new("/a")).len(), "demo-".len() + 10);
     }
@@ -1387,5 +1509,94 @@ exit 0
     fn exec_error_text_skips_empty_streams() {
         let out = ExecOutput { stdout: "  ".into(), stderr: "boom\n".into(), code: Some(2) };
         assert_eq!(out.error_text(), "Error (Exit 2): boom");
+    }
+
+    #[test]
+    fn image_tags_follow_their_inputs() {
+        let plain = Profile::new("demo", "/m");
+        let (img, steps) = image_plan(&plain, "arm64");
+        assert!(img.starts_with("urithiru-base:"), "{img}");
+        assert_eq!(img.len(), "urithiru-base:".len() + 12);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].containerfile, BASE_CONTAINERFILE);
+        // Same inputs, same tag; another architecture, another tag.
+        assert_eq!(image_plan(&plain, "arm64").0, img);
+        assert_ne!(image_plan(&plain, "amd64").0, img);
+
+        let mut tools = plain.clone();
+        tools.setup = Some("apt-get install -y ripgrep".into());
+        let (layer, steps) = image_plan(&tools, "arm64");
+        assert!(layer.starts_with("demo-ready:"), "{layer}");
+        assert_eq!(steps.iter().map(|s| s.tag.as_str()).collect::<Vec<_>>(), [img.as_str(), layer.as_str()]);
+        assert!(steps[1].containerfile.starts_with(&format!("FROM {img}\n")));
+        tools.setup = Some("apt-get install -y jq".into());
+        assert_ne!(image_plan(&tools, "arm64").0, layer);
+
+        // A caller's own base: nothing of Urithiru's to build.
+        let mut own = tools.clone();
+        own.base_image = Some("example/img:1".into());
+        let (_, steps) = image_plan(&own, "arm64");
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].containerfile.starts_with("FROM example/img:1\n"));
+        own.setup = None;
+        assert_eq!(image_plan(&own, "arm64"), ("example/img:1".to_string(), vec![]));
+    }
+
+    #[test]
+    fn setup_runs_exactly_as_written() {
+        let mut p = Profile::new("demo", "/m");
+        let script = "echo \"a b\" 'c'\nprintf '%s\\n' $HOME && \\\n  true";
+        p.setup = Some(script.into());
+        let (_, steps) = image_plan(&p, "amd64");
+        let run = steps[1].containerfile.lines().nth(1).unwrap().strip_prefix("RUN ").unwrap();
+        let argv: Vec<String> = serde_json::from_str(run).unwrap();
+        assert_eq!(argv, ["/bin/bash", "-c", &format!("set -e\n{script}")]);
+    }
+
+    #[test]
+    fn architectures_get_debian_names() {
+        assert_eq!(normalize_arch("aarch64\n"), "arm64");
+        assert_eq!(normalize_arch("x86_64"), "amd64");
+        assert_eq!(normalize_arch("amd64"), "amd64");
+        assert_eq!(normalize_arch("riscv64"), "riscv64");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_image_is_built_and_a_hard_remove_spares_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        std::fs::write(dir.path().join("no-images"), "").unwrap();
+        let mut p = Profile::new("demo", dir.path().join("marker"));
+        p.setup = Some("touch /tools".into());
+        let c = Container::new(dir.path(), p).with_engine_binary(Engine::Docker, &bin);
+        let image = c.build_image(&|_| {}).unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        // Docker's aarch64 counts as arm64.
+        assert_eq!(image, image_plan(c.profile(), "arm64").0);
+        let builds: Vec<&str> = calls.lines().filter(|l| l.starts_with("build -t ")).collect();
+        assert_eq!(builds.len(), 2, "{calls}");
+        assert!(builds[0].contains("urithiru-base:") && builds[1].contains(&image), "{calls}");
+        assert!(calls.contains("mise --version"), "the base Containerfile was built: {calls}");
+        assert!(calls.contains("touch /tools"), "{calls}");
+
+        c.remove(true);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains(&format!("rmi {image}")), "{calls}");
+        assert!(!calls.contains("rmi -f"), "{calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_network_a_missing_image_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        std::fs::write(dir.path().join("no-images"), "").unwrap();
+        let c = Container::new(dir.path(), Profile::new("demo", dir.path().join("marker")))
+            .with_podman(&bin)
+            .with_options(ContainerOptions { network: Some("none".into()), ..Default::default() });
+        let err = c.build_image(&|_| {}).unwrap_err().to_string();
+        assert!(err.contains("needs the network"), "{err}");
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("build -t"));
     }
 }

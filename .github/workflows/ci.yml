@@ -16,3 +16,56 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets -- -D warnings
+
+  # Builds the base and a profile layer on a real engine, on both
+  # architectures, and checks the container works, including with no network.
+  images:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        engine: [docker, podman]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install podman
+        if: matrix.engine == 'podman'
+        run: command -v podman || { sudo apt-get update && sudo apt-get install -y podman; }
+      - run: ${{ matrix.engine }} version
+      - name: Build and run on ${{ matrix.engine }}
+        env:
+          URITHIRU_REAL_ENGINE: ${{ matrix.engine }}
+          URITHIRU_OUT: ${{ runner.temp }}/out
+        run: cargo test --test real_engine -- --ignored --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.os }}-${{ matrix.engine }}
+          path: ${{ runner.temp }}/out
+
+  # Same inputs, same image: on each architecture, Docker and Podman must
+  # compute the same tags and install the same package versions.
+  same-image:
+    needs: images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Compare engines on each architecture
+        run: |
+          set -eu
+          for os in ubuntu-24.04 ubuntu-24.04-arm; do
+            diff -u out/image-$os-docker/tags.txt out/image-$os-podman/tags.txt
+            diff -u out/image-$os-docker/packages.txt out/image-$os-podman/packages.txt
+            echo "$os: same tags, same $(wc -l < out/image-$os-docker/packages.txt) packages"
+          done
+          # Across architectures the tags must differ. Package versions are
+          # shown, not enforced: Debian may rebuild one architecture's package.
+          if diff -q out/image-ubuntu-24.04-docker/tags.txt out/image-ubuntu-24.04-arm-docker/tags.txt; then
+            echo "the tags should differ between amd64 and arm64"; exit 1
+          fi
+          diff <(cut -d' ' -f1,2 out/image-ubuntu-24.04-docker/packages.txt) \
+               <(cut -d' ' -f1,2 out/image-ubuntu-24.04-arm-docker/packages.txt) || true

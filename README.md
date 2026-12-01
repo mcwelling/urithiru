@@ -39,14 +39,26 @@ println!("{}", out.stdout);
 | Field | Meaning |
 |---|---|
 | `name_prefix` | Containers are named `<prefix>-<first 10 hex of SHA-256(project path)>`. |
-| `base_image` | Image the first start runs from. |
-| `setup` | Shell command run once on the base image. The result is committed as `baked_image`, and later first starts use that. |
+| `base_image` | Image to build on. `None`, the default, is Urithiru's own base (below). |
+| `image_repo` | Repository the profile's image is tagged in: `<repo>:<hash>`. Defaults to `<prefix>-ready`. |
+| `setup` | Shell command (bash) that installs the profile's tools. It becomes one `RUN` step on top of the base, built once and reused. |
 | `mounts` | Extra bind mounts. The project is always mounted read-write at `/workspace`; a read-only mount inside it (a state directory, say) lays over the project's copy. |
 | `env` | `NAME=value` variables for the container. |
 | `after_start` | Commands run after every start or resume (copying keys, setting a git identity). Failures are ignored. |
 | `options_label` | Label recording the memory, CPU and network options, so a change recreates the container. |
 | `marker` | File holding the id of the container last started, so a leftover container with the same name is replaced instead of reused. |
 | `legacy_name` | An older container name to remove when it holds this project. |
+
+## Images
+
+Urithiru builds images rather than saving a configured container:
+
+- **The base**, [`images/base.Containerfile`](images/base.Containerfile): `debian:trixie-slim` pinned by digest, every package from one day's snapshot of the Debian archive (security updates included), and mise checked against its published SHA-256. It has git, curl, ssh, build-essential, pkg-config, python3, xz and unzip. It is tagged `urithiru-base:<hash>`.
+- **The profile's layer:** `FROM` the base, then `RUN` the profile's `setup`. It is tagged `<image_repo>:<hash>`.
+
+Each hash covers the image's inputs and the architecture, so the same inputs give the same tag, and changing any input builds a new image while the old one stays usable. An image that exists is reused, which is also why a container with `network = "none"` can start once its image has been built. `remove(true)` removes the profile's image only when no container uses it.
+
+CI builds both images on amd64 and arm64 with Docker and with Podman, and checks that the two engines produce the same tags and the same package versions.
 
 ## How commands run
 
