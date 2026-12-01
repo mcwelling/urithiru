@@ -1,0 +1,13 @@
+name = "model"
+version = "0.1.0"
+defaultTargets = ["Model.Current"]
+
+# Pinned to the Veil the shared toolchain built, so scripts/link-veil.sh can
+# reuse that build. Bump the rev only together with the toolchain.
+[[require]]
+name = "veil"
+git = "https://github.com/verse-lab/veil.git"
+rev = "00a1f980bd46bf3f039d355db141183d05797e9f"
+
+[[lean_lib]]
+name = "Model"
