@@ -32,7 +32,7 @@ The model's `inspect` step and `urithiru_core::decide` are the same decision, wr
 | **P4** resume, don't recreate | Inductive (`needless` ghost), SMT-trusted. | **Theorem** `decide_resumes_a_sound_container`. | Unit tests; real-engine resumes keep their container. | A2, A3, A6 |
 | **P5** legacy removal confined | Not modelled. | Not carried. | Unit tests. | A7 |
 | **P6** deterministic naming | Not modelled. | Not carried. | Unit tests. | A7, A16 |
-| **P7** no leftover processes | Not modelled. | Not carried. | Real tests of timeouts and cancels (Syl's `real_podman.rs`). **Known gaps** (a fork during the scan, a command started after the cancel) **not fixed yet.** | A8, A9 |
+| **P7** no leftover processes | Not modelled. | Not carried. | Real tests of timeouts and cancels (Syl's `real_podman.rs`). Both known gaps fixed: the cleanup scans until a pass kills nothing (unit test, Linux: a command forking throughout), and leaves a tombstone that every exec checks before it runs (unit test: a command started after its cleanup never runs, failing without the tombstone). Real-engine test `a_cancelled_command_leaves_nothing_running`: a forking command that times out, and 20 commands cancelled as they start. | A8, A9, A11 |
 | **P8** cleanup confined | Not modelled. | Not carried. | Unit test of the kill script's match. **PID reuse** between scan and kill is not handled. | A10, A11 |
 | **P9** exec returns on time | Not modelled. | Not carried. | Real timeout test. Unit tests that a child doesn't keep a pipe it inherited by mistake (`spawn.rs`, with a control showing it would without the fix). | A12, A17 |
 | **P10** OOM kills only to commands that could cause them | Not modelled. | Not carried. | **Expected to fail on the current code** (the shared counter); not fixed yet. | A11 |
@@ -67,7 +67,8 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 - **Refinement.** No proof that `decide` (and the driver's sequence) refines the Veil model's actions; the connection is by review.
 - **SMT trust.** The model's invariants are cvc5-checked and trusted, not reconstructed for Lean's kernel. Reconstruction hasn't been tried.
 - **Not modelled:** P11's two projects and a shared image; full engine restarts (lost mounts are modelled); P3, P5, P6.
-- **Not fixed:** P7's two cleanup gaps, P8's PID reuse, P10's attribution.
+- **Not fixed:** P8's PID reuse, P10's attribution.
+- **P7's bound under a fork storm.** A command that forks faster than the cleanup kills could keep it scanning; passes stop at 1,000 and the caller stops waiting after 10 s. The process simulation planned in the spec isn't built.
 - **Not in CI:** the Veil and Aeneas gates need the correctness toolchain; they run locally (`scripts/check-veil.sh`, `scripts/verify-aeneas.sh`).
 
 ## Trusted base

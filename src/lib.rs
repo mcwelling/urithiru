@@ -621,16 +621,48 @@ fn new_exec_tag() -> String {
     format!("{}-{n}-{nanos}", std::process::id())
 }
 
+/// The argv prefix that runs [`tombstone_check`] before the command.
+fn tombstone_checked() -> [String; 4] {
+    ["/bin/sh".into(), "-c".into(), tombstone_check(), "urithiru-exec".into()]
+}
+
+/// Where a cancelled exec's tombstone goes in the container, by tag.
+const TOMBSTONE_PREFIX: &str = "/tmp/.urithiru-cancelled.";
+
+/// The first thing every tagged exec runs: it gives up if its exec was
+/// already cancelled, and otherwise becomes the command. This covers an
+/// engine that starts the command only after the cleanup has run (P7):
+/// either the check comes after the tombstone and the command never runs,
+/// or the check came first, so the process already existed when the
+/// cleanup scanned and was killed.
+fn tombstone_check() -> String {
+    format!("test -e \"{TOMBSTONE_PREFIX}${EXEC_TAG}\" && exit 137; exec \"$@\"")
+}
+
 /// Kills every process whose environment has `URITHIRU_EXEC=<tag>`: all a command
 /// started, including ones that left its process group or session (a test
 /// harness, `setsid`, a backgrounded server), which `timeout` and killing
 /// the podman client both miss.
+///
+/// It first leaves a tombstone, so a command the engine hasn't started yet
+/// never runs (see [`tombstone_check`]). Then it scans `/proc` until a pass
+/// kills nothing: a process forked during a pass, after the list of pids was
+/// read, is found by the next one. A process the kernel can't kill at once
+/// (stuck in the kernel) would keep every pass busy, so passes stop at 1,000;
+/// the caller stops waiting after 10 s either way. Tombstones older than an
+/// hour are removed.
 fn kill_tagged_script(tag: &str) -> String {
     format!(
-        "for f in /proc/[0-9]*/environ; do \
-           if tr '\\0' '\\n' < \"$f\" 2>/dev/null | grep -qxF '{EXEC_TAG}={tag}'; then \
-             p=${{f#/proc/}}; kill -KILL \"${{p%/environ}}\" 2>/dev/null; \
-           fi; \
+        ": > '{TOMBSTONE_PREFIX}{tag}'; \
+         find /tmp -maxdepth 1 -name '.urithiru-cancelled.*' -mmin +60 -delete 2>/dev/null; \
+         found=1; passes=0; \
+         while [ $found = 1 ] && [ $passes -lt 1000 ]; do \
+           found=0; passes=$((passes + 1)); \
+           for f in /proc/[0-9]*/environ; do \
+             if tr '\\0' '\\n' < \"$f\" 2>/dev/null | grep -qxF '{EXEC_TAG}={tag}'; then \
+               p=${{f#/proc/}}; kill -KILL \"${{p%/environ}}\" 2>/dev/null && found=1; \
+             fi; \
+           done; \
          done; true"
     )
 }
@@ -1832,6 +1864,7 @@ impl Container {
             // Killing the host-side podman client doesn't stop the process
             // in the container: on timeout or cancel the tagged processes
             // are killed, and `timeout` bounds them in case that fails.
+            .args(tombstone_checked())
             .args(["timeout", "-s", "KILL", &in_container_limit(timeout)])
             .args(["/bin/bash", "-c", cmd])
             .stdout(Stdio::piped())
@@ -1905,6 +1938,7 @@ impl Container {
         }
         let mut child = cmd
             .args(["--workdir", &self.workdir, &self.name])
+            .args(tombstone_checked())
             .args(["timeout", "-s", "KILL", &in_container_limit(timeout)])
             .args(argv)
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -2268,6 +2302,73 @@ exit 0
         assert!(!status.success(), "the tagged process should have been killed");
         assert!(other.try_wait().unwrap().is_none(), "the untagged one should still run");
         let _ = other.kill();
+    }
+
+    /// Runs `argv` behind the tombstone check, as an exec tagged `tag` would.
+    fn run_checked(tag: &str, argv: &[&str]) -> std::process::Output {
+        let [sh, c, script, name] = tombstone_checked();
+        std::process::Command::new(sh).args([c, script, name]).args(argv).env(EXEC_TAG, tag).output().unwrap()
+    }
+
+    /// P7: an exec the engine starts only after its cleanup ran never runs
+    /// its command.
+    #[test]
+    fn a_command_started_after_its_cleanup_never_runs() {
+        let tag = new_exec_tag();
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let st = std::process::Command::new("/bin/sh").args(["-c", &kill_tagged_script(&tag)]).status().unwrap();
+        assert!(st.success());
+        let out = run_checked(&tag, &["touch", ran.to_str().unwrap()]);
+        let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
+        assert_eq!(out.status.code(), Some(137));
+        assert!(!ran.exists(), "the command ran after its cleanup");
+    }
+
+    /// Without a tombstone the check is invisible: arguments, output and
+    /// exit code pass through.
+    #[test]
+    fn the_tombstone_check_passes_the_command_through() {
+        let out = run_checked(&new_exec_tag(), &["sh", "-c", "printf '%s|' \"$@\"; exit 3", "sh", "a b", "$HOME"]);
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|$HOME|");
+    }
+
+    /// P7: processes a command forks while the cleanup scans are killed too.
+    /// A single scan misses every child forked after it listed `/proc`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processes_forked_during_the_scan_are_killed_too() {
+        use std::process::Command;
+        let tag = new_exec_tag();
+        let tagged = |tag: &str| -> Vec<i32> {
+            let want = format!("{EXEC_TAG}={tag}");
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|e| {
+                    let e = e.ok()?;
+                    let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+                    let env = std::fs::read(e.path().join("environ")).ok()?;
+                    env.split(|b| *b == 0).any(|v| v == want.as_bytes()).then_some(pid)
+                })
+                .collect()
+        };
+        let mut forker = Command::new("setsid")
+            .args(["sh", "-c", "while :; do sleep 30 & done"])
+            .env(EXEC_TAG, &tag)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let st = Command::new("/bin/sh").args(["-c", &kill_tagged_script(&tag)]).status().unwrap();
+        assert!(st.success());
+        let _ = forker.wait();
+        let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
+        let left = tagged(&tag);
+        for pid in &left {
+            // SAFETY: a signal to a pid this test's own command started.
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+        assert!(left.is_empty(), "tagged processes survived the cleanup: {left:?}");
     }
 
     #[test]

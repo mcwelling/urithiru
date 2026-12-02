@@ -517,3 +517,43 @@ async fn sessions_keep_their_container_from_other_clients() {
     assert!(started, "fresh was still refused after the sessions ended");
     assert_ne!(id_of(&e), id, "fresh made a new container");
 }
+
+/// P7: a cancelled or timed-out command leaves nothing running, whether it
+/// keeps forking (some children are forked while the cleanup scans) or the
+/// cancel comes as the exec starts (the engine may start it after the
+/// cleanup ran).
+#[tokio::test]
+#[ignore]
+async fn a_cancelled_command_leaves_nothing_running() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let c = Container::new(project.path(), Profile::new("urithiru-test", state.path().join("marker"))).with_engine(engine);
+    let t = Throwaway(c.clone());
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    let c = &t.0;
+    // Each case's processes run `sleep <n>`, so they can be counted.
+    let running = |n: u32| async move {
+        let cmd = format!(
+            "for f in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$f\" 2>/dev/null; echo; done | grep -c '^sleep {n} ' || true"
+        );
+        sh(c, &cmd).await
+    };
+
+    // A command that forks all the time, in its own session, times out.
+    let forker = "setsid sh -c 'while :; do sleep 3001 & sleep 0.01; done' & wait";
+    let err = c.exec(forker, Duration::from_secs(2), &CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(err, urithiru::ExecError::TimedOut(_)), "{err}");
+    assert_eq!(running(3001).await, "0", "the forking command survived its timeout");
+
+    // Cancelled as it starts, many times over.
+    for _ in 0..20 {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = c.exec("setsid sleep 3002 & wait", Duration::from_secs(60), &cancel).await.unwrap_err();
+        assert!(matches!(err, urithiru::ExecError::Cancelled), "{err}");
+    }
+    // Give a late start time to happen.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(running(3002).await, "0", "a command cancelled as it started is running");
+}
