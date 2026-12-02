@@ -83,9 +83,9 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 1 · in progress</div>
+<div class="label">Phase 1 · done when this lands</div>
 <h3>A reproducible base</h3>
-<p>Decided while building it: the base is <code>debian:trixie-slim</code> (current stable) rather than bookworm; apt packages come from a pinned snapshot of the Debian archive; and a caller's tool layer stays a shell script, which becomes one <code>RUN</code> step. The first PR has the base, hash-tagged builds, CI on both architectures and engines, and a <code>--fresh</code> that no longer removes other projects' containers. Running as the host's uid follows in its own PR.</p>
+<p>Decided while building it: the base is <code>debian:trixie-slim</code> (current stable) rather than bookworm; apt packages come from a pinned snapshot of the Debian archive; and a caller's tool layer stays a shell script, which becomes one <code>RUN</code> step. The first PR has the base, hash-tagged builds, CI on both architectures and engines, and a <code>--fresh</code> that no longer removes other projects' containers. Running as the host's uid came in a second PR: <code>RunAs::Auto</code> runs commands as the project's owner on rootful Docker on Linux, and a container is recreated when its image, mounts, environment or user change. CI on both architectures and engines met the done condition.</p>
 <ul>
   <li>A checked-in Containerfile on <code>debian:trixie-slim</code>, with git, curl, ca-certificates, build-essential, pkg-config, python3 and mise. Callers layer their own tools on top, as Syl does with ripgrep, jq and yq.</li>
   <li>Build it with <code>podman build</code>, replacing the <code>podman commit</code> of a hand-configured container. Tag each image with a hash of its inputs (Containerfile, caller layer, architecture), so an image is rebuilt exactly when something changed.</li>

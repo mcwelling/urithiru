@@ -39,7 +39,7 @@ jobs:
         env:
           URITHIRU_REAL_ENGINE: ${{ matrix.engine }}
           URITHIRU_OUT: ${{ runner.temp }}/out
-        run: cargo test --test real_engine -- --ignored --nocapture
+        run: cargo test --test real_engine -- --ignored --nocapture --test-threads=1
       - uses: actions/upload-artifact@v4
         with:
           name: image-${{ matrix.os }}-${{ matrix.engine }}

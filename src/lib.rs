@@ -228,6 +228,20 @@ fn normalize_arch(arch: &str) -> String {
     }
 }
 
+/// The uid and gid owning `dir`.
+fn project_owner(dir: &Path) -> Option<(u32, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).ok().map(|m| (m.uid(), m.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// One image to build: its tag and Containerfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageStep {
@@ -342,6 +356,9 @@ pub struct Container {
     lifecycle: std::sync::Arc<std::sync::Mutex<()>>,
     /// Worked out from `options` and podman on first use.
     resources: std::sync::Arc<std::sync::OnceLock<Resources>>,
+    /// The `(uid, gid)` commands run as, or `None` for root. Worked out on
+    /// first use.
+    host_user: std::sync::Arc<std::sync::OnceLock<Option<(u32, u32)>>>,
     /// Out-of-memory kills counted so far (`u64::MAX` before the first
     /// count), to tell when a command lost processes to the memory limit.
     oom_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -395,12 +412,63 @@ pub struct ContainerOptions {
     pub memory: String,
     /// `--cpus`, when limited.
     pub cpus: Option<String>,
+    /// Which user commands run as.
+    pub run_as: RunAs,
 }
 
 impl Default for ContainerOptions {
     fn default() -> Self {
-        ContainerOptions { network: None, memory: "auto".to_string(), cpus: None }
+        ContainerOptions { network: None, memory: "auto".to_string(), cpus: None, run_as: RunAs::Auto }
     }
+}
+
+/// Which user commands in the container run as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunAs {
+    /// The host user on rootful Docker on Linux, root everywhere else. On
+    /// rootless Podman and Docker, root in the container is already your
+    /// own user on the host, and Docker Desktop and OrbStack translate
+    /// ownership themselves.
+    #[default]
+    Auto,
+    /// root.
+    Root,
+    /// The owner of the project directory (its uid and gid), so files the
+    /// agent writes stay yours. Commands can't use root: system packages
+    /// belong in the profile's `setup`.
+    HostUser,
+}
+
+impl RunAs {
+    /// `"auto"`, `"root"` or `"host"`.
+    pub fn parse(s: &str) -> Option<RunAs> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(RunAs::Auto),
+            "root" => Some(RunAs::Root),
+            "host" => Some(RunAs::HostUser),
+            _ => None,
+        }
+    }
+}
+
+/// `HOME` for the host user inside the container.
+pub const HOST_USER_HOME: &str = "/home/urithiru";
+
+/// Run as root right after a start, when commands run as `uid:gid`: gives
+/// that uid a passwd entry whose home is [`HOST_USER_HOME`] (ssh and others
+/// refuse a user without one, and ssh finds `~/.ssh` through it, not through
+/// `$HOME`), and a home it owns. An existing entry, such as the one Podman's
+/// `keep-id` writes with the working directory as home, gets its home field
+/// set. Safe to run again.
+fn host_user_setup_script(uid: u32, gid: u32) -> String {
+    format!(
+        "getent group {gid} >/dev/null || echo 'urithiru:x:{gid}:' >> /etc/group; \
+         if getent passwd {uid} >/dev/null; then \
+           awk -F: -v OFS=: '$3 == {uid} {{ $6 = \"{HOST_USER_HOME}\" }} 1' /etc/passwd > /etc/passwd.urithiru \
+             && cat /etc/passwd.urithiru > /etc/passwd && rm -f /etc/passwd.urithiru; \
+         else echo 'urithiru:x:{uid}:{gid}:urithiru:{HOST_USER_HOME}:/bin/bash' >> /etc/passwd; fi; \
+         mkdir -p {HOST_USER_HOME} && chown {uid}:{gid} {HOST_USER_HOME}"
+    )
 }
 
 /// Share of podman's memory an `"auto"` container gets; the rest is left to
@@ -535,6 +603,7 @@ impl Container {
             options: ContainerOptions::default(),
             lifecycle: Default::default(),
             resources: Default::default(),
+            host_user: Default::default(),
             oom_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
         }
     }
@@ -543,6 +612,7 @@ impl Container {
     pub fn with_options(mut self, options: ContainerOptions) -> Self {
         self.options = options;
         self.resources = Default::default();
+        self.host_user = Default::default();
         self
     }
 
@@ -594,7 +664,7 @@ impl Container {
         } else {
             label
         };
-        label != self.options.label(&self.resources())
+        label != self.container_label(&self.image())
     }
 
     /// Treat `dir` as the in-container project path. Tests pair this with a
@@ -654,19 +724,73 @@ impl Container {
     /// Rootless Podman and Docker map root to your own user instead, and
     /// Docker Desktop and OrbStack run containers in a VM.
     pub fn engine_warning(&self) -> Option<String> {
-        if !cfg!(target_os = "linux") || self.engine() != Engine::Docker {
+        if !self.rootful_docker() {
             return None;
         }
-        let out = self.cmd().args(["info", "--format", "{{.SecurityOptions}}"]).output().ok()?;
-        if !out.status.success() || String::from_utf8_lossy(&out.stdout).contains("rootless") {
-            return None;
-        }
-        Some(
+        Some(if self.host_user().is_some() {
+            "Docker is running as root. Commands run as your own user, so files in the project \
+             stay yours, but the container is a weaker sandbox (escaping it gives root on this \
+             machine). Rootless Docker or Podman avoid that."
+                .to_string()
+        } else {
             "Docker is running as root, so files the agent creates in the project will be \
              owned by root, and the container is a weaker sandbox (escaping it gives root on \
              this machine). Rootless Docker or Podman avoid both."
-                .to_string(),
-        )
+                .to_string()
+        })
+    }
+
+    /// Rootful Docker on Linux: the one setup where root in the container is
+    /// root on the host and files keep their in-container owner.
+    fn rootful_docker(&self) -> bool {
+        if !cfg!(target_os = "linux") || self.engine() != Engine::Docker {
+            return false;
+        }
+        let Ok(out) = self.cmd().args(["info", "--format", "{{.SecurityOptions}}"]).output() else {
+            return false;
+        };
+        out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("rootless")
+    }
+
+    /// The `(uid, gid)` commands run as, or `None` for root (see [`RunAs`]).
+    pub fn host_user(&self) -> Option<(u32, u32)> {
+        *self.host_user.get_or_init(|| match self.options.run_as {
+            RunAs::Root => None,
+            RunAs::HostUser => project_owner(&self.project_dir),
+            RunAs::Auto => {
+                if self.rootful_docker() {
+                    project_owner(&self.project_dir)
+                } else {
+                    None
+                }
+            }
+        })
+    }
+
+    /// The label recorded on the container: the options, the user, and a
+    /// hash of everything else the container was created with (image,
+    /// mounts, environment). A difference in any of them recreates it.
+    fn container_label(&self, image: &str) -> String {
+        let p = &self.profile;
+        let mut parts: Vec<String> = vec!["container".into(), image.into()];
+        parts.extend(p.mounts.iter().map(Mount::arg));
+        parts.extend(p.env.iter().cloned());
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let user = match self.host_user() {
+            Some((u, g)) => format!("{u}:{g}"),
+            None => "root".into(),
+        };
+        format!("{};user={user};spec={}", self.options.label(&self.resources()), input_hash(&refs))
+    }
+
+    /// As root, ready the host user's account in a started container.
+    fn setup_host_user(&self) {
+        if let Some((uid, gid)) = self.host_user() {
+            let _ = self
+                .cmd()
+                .args(["exec", "--user", "0", &self.name, "/bin/sh", "-c", &host_user_setup_script(uid, gid)])
+                .output();
+        }
     }
 
     fn bin(&self) -> PathBuf {
@@ -856,6 +980,7 @@ impl Container {
         if saved_id.is_some() && saved_id == live_id && !options_changed {
             progress("Resuming container...");
             let _ = self.run_engine(&["start", &self.name]);
+            self.setup_host_user();
             self.run_after_start();
             if !self.workspace_mounted() {
                 progress("Workspace bind mount lost after warm start — rebuilding container...");
@@ -939,7 +1064,7 @@ impl Container {
         let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
         let mut args: Vec<String> = [
             "run", "-d", "--name", &self.name,
-            "--label", &format!("{}={}", p.options_label, self.options.label(&res)),
+            "--label", &format!("{}={}", p.options_label, self.container_label(image)),
             &format!("--memory={}m", res.memory_mb),
             "-e", "TERM=xterm-256color",
             "-e", &format!("TERM_PROGRAM={term_program}"),
@@ -955,6 +1080,14 @@ impl Container {
         }
         args.extend(self.options.cpus.as_ref().map(|c| format!("--cpus={c}")));
         args.extend(self.options.network.as_ref().map(|n| format!("--network={n}")));
+        if let Some((uid, gid)) = self.host_user() {
+            // Podman maps the host user to the same uid; Docker has no
+            // user namespace to set up.
+            if self.engine() == Engine::Podman {
+                args.push("--userns=keep-id".into());
+            }
+            args.extend(["--user".into(), format!("{uid}:{gid}"), "-e".into(), format!("HOME={HOST_USER_HOME}")]);
+        }
         args.extend(["--workdir", WORKDIR, "-it", image, "/bin/bash"].map(String::from));
         args
     }
@@ -972,6 +1105,7 @@ impl Container {
         }
         let args = self.run_args(&image);
         self.run_engine(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.setup_host_user();
         self.run_after_start();
         Ok(())
     }
@@ -1395,7 +1529,7 @@ exit 0
     }
 
     fn opts(memory: &str, cpus: Option<&str>) -> ContainerOptions {
-        ContainerOptions { network: None, memory: memory.into(), cpus: cpus.map(Into::into) }
+        ContainerOptions { network: None, memory: memory.into(), cpus: cpus.map(Into::into), run_as: RunAs::Auto }
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -1495,12 +1629,19 @@ exit 0
         p.mounts.push(Mount::read_only("/host/state", "/workspace/.state"));
         p.env.push("A=1".into());
         let c = Container::new(Path::new("/nonexistent/proj"), p)
-            .with_options(ContainerOptions { network: Some("none".into()), memory: "1g".into(), cpus: Some("2".into()) });
+            .with_options(ContainerOptions {
+                network: Some("none".into()),
+                memory: "1g".into(),
+                cpus: Some("2".into()),
+                run_as: RunAs::Root,
+            });
         let args = c.run_args("img:1");
         let at = |s: &str| args.iter().position(|a| a == s).unwrap_or_else(|| panic!("{s} missing from {args:?}"));
         assert!(at("/nonexistent/proj:/workspace:rw") < at("/host/state:/workspace/.state:ro"));
         assert_eq!(args[at("A=1") - 1], "-e");
-        assert!(args.contains(&"demo.options=memory=1024m;cpus=2;network=none".to_string()));
+        let label = args.iter().find(|a| a.starts_with("demo.options=")).unwrap();
+        assert!(label.starts_with("demo.options=memory=1024m;cpus=2;network=none;user=root;spec="), "{label}");
+        assert!(!args.contains(&"--user".to_string()));
         assert!(args.contains(&"--memory=1024m".to_string()));
         assert_eq!(&args[args.len() - 2..], ["img:1", "/bin/bash"]);
     }
@@ -1598,5 +1739,88 @@ exit 0
         let err = c.build_image(&|_| {}).unwrap_err().to_string();
         assert!(err.contains("needs the network"), "{err}");
         assert!(!std::fs::read_to_string(&log).unwrap().contains("build -t"));
+    }
+
+    #[test]
+    fn run_as_names() {
+        assert_eq!(RunAs::parse(" Host "), Some(RunAs::HostUser));
+        assert_eq!(RunAs::parse("root"), Some(RunAs::Root));
+        assert_eq!(RunAs::parse("auto"), Some(RunAs::Auto));
+        assert_eq!(RunAs::parse("nobody"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_host_user_runs_as_the_projects_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let owner = format!("{}:{}", meta.uid(), meta.gid());
+        let host = ContainerOptions { run_as: RunAs::HostUser, ..Default::default() };
+        let make = |engine| {
+            Container::new(dir.path(), Profile::new("demo", "/m"))
+                .with_engine_binary(engine, "/nonexistent")
+                .with_options(host.clone())
+        };
+
+        let docker = make(Engine::Docker).run_args("img:1");
+        let user = docker.iter().position(|a| a == "--user").expect("--user");
+        assert_eq!(docker[user + 1], owner);
+        assert!(docker.contains(&format!("HOME={HOST_USER_HOME}")));
+        assert!(!docker.contains(&"--userns=keep-id".to_string()));
+        assert!(docker.iter().any(|a| a.contains(&format!(";user={owner};spec="))), "{docker:?}");
+
+        let podman = make(Engine::Podman).run_args("img:1");
+        assert!(podman.contains(&"--userns=keep-id".to_string()), "{podman:?}");
+        assert!(podman.contains(&owner));
+    }
+
+    #[test]
+    fn the_label_changes_with_anything_the_container_is_created_with() {
+        let base = || Profile::new("demo", "/m");
+        let label = |p: Profile, run_as: RunAs, image: &str| {
+            Container::new(Path::new("/nonexistent/proj"), p)
+                .with_engine_binary(Engine::Podman, "/nonexistent")
+                .with_options(ContainerOptions { memory: "1g".into(), run_as, ..Default::default() })
+                .container_label(image)
+        };
+        let first = label(base(), RunAs::Root, "img:1");
+        assert_eq!(first, label(base(), RunAs::Root, "img:1"));
+        assert_ne!(first, label(base(), RunAs::Root, "img:2"));
+        let mut mounted = base();
+        mounted.mounts.push(Mount::read_only("/a", "/b"));
+        assert_ne!(first, label(mounted, RunAs::Root, "img:1"));
+        let mut env = base();
+        env.env.push("X=1".into());
+        assert_ne!(first, label(env, RunAs::Root, "img:1"));
+        // A project with no owner to read stays root even when asked.
+        assert_eq!(first, label(base(), RunAs::HostUser, "img:1"));
+    }
+
+    #[test]
+    fn the_host_user_setup_is_idempotent_shell() {
+        let s = host_user_setup_script(1001, 1002);
+        assert!(s.contains("else echo 'urithiru:x:1001:1002:urithiru:/home/urithiru:/bin/bash' >> /etc/passwd"));
+        assert!(s.contains(r#"'$3 == 1001 { $6 = "/home/urithiru" } 1'"#), "{s}");
+        assert!(s.contains("getent group 1002 >/dev/null ||"));
+        assert!(s.contains("chown 1001:1002 /home/urithiru"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_as_the_host_user_readies_its_account_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        let mut p = Profile::new("demo", dir.path().join("marker"));
+        p.after_start.push("echo after-start".into());
+        let c = Container::new(dir.path(), p)
+            .with_engine_binary(Engine::Docker, &bin)
+            .with_options(ContainerOptions { run_as: RunAs::HostUser, ..Default::default() });
+        c.start_or_resume(false, &|_| {}).unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let setup = calls.find("exec --user 0 ").expect("root setup");
+        let after = calls.find("echo after-start").expect("after-start");
+        assert!(setup < after, "{calls}");
+        assert!(calls.contains("getent passwd"), "{calls}");
     }
 }

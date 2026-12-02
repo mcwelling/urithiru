@@ -10,10 +10,11 @@
 //! the images are kept, so a second run reuses them. With
 //! `URITHIRU_OUT=<dir>`, the image tag and the base's package list are written
 //! there, so CI can compare builds across engines and machines.
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use urithiru::{image_plan, Container, ContainerOptions, Engine, Profile};
+use urithiru::{image_plan, Container, ContainerOptions, Engine, Profile, RunAs};
 
 fn engine() -> Option<Engine> {
     let e = std::env::var("URITHIRU_REAL_ENGINE").ok().as_deref().and_then(Engine::parse);
@@ -73,6 +74,10 @@ async fn the_base_builds_runs_and_works_offline() {
         std::fs::write(format!("{out}/packages.txt"), pkgs + "\n").unwrap();
     }
 
+    // Whatever user commands run as, what they write in the project is
+    // owned by the project's owner on the host.
+    assert_owned_by_project_owner(c, project.path()).await;
+
     // Once the image exists, a container with no network starts from it.
     c.remove(false);
     let offline = c.clone().with_options(ContainerOptions { network: Some("none".into()), ..Default::default() });
@@ -81,4 +86,42 @@ async fn the_base_builds_runs_and_works_offline() {
     assert_eq!(sh(&t2.0, "cat /etc/urithiru-test-layer").await, "layer");
     let net = t2.0.exec("curl -fsS -m 5 https://deb.debian.org", Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
     assert!(!net.success(), "the offline container reached the network");
+}
+
+async fn assert_owned_by_project_owner(c: &Container, project: &std::path::Path) {
+    sh(c, "mkdir -p made/by && echo hi > made/by/agent.txt").await;
+    let want = std::fs::metadata(project).unwrap();
+    for f in ["made", "made/by/agent.txt"] {
+        let got = std::fs::metadata(project.join(f)).unwrap();
+        assert_eq!((got.uid(), got.gid()), (want.uid(), want.gid()), "{f} has the wrong owner");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_host_user_mode_works() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let owner = std::fs::metadata(project.path()).unwrap();
+    let c = Container::new(project.path(), Profile::new("urithiru-test", state.path().join("marker")))
+        .with_engine(engine)
+        .with_options(ContainerOptions { run_as: RunAs::HostUser, ..Default::default() });
+    assert_eq!(c.host_user(), Some((owner.uid(), owner.gid())));
+    let t = Throwaway(c);
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    let c = &t.0;
+    assert_eq!(sh(c, "id -u").await, owner.uid().to_string());
+    assert_eq!(sh(c, "echo $HOME").await, urithiru::HOST_USER_HOME);
+    // An account (ssh refuses a uid without one) and a home it can write.
+    assert_eq!(sh(c, "getent passwd $(id -u) | cut -d: -f6").await, urithiru::HOST_USER_HOME);
+    sh(c, "touch $HOME/ok && git config --global user.name test && git config --global user.name").await;
+    sh(c, "ssh -V 2>&1 && mise --version && gcc --version >/dev/null").await;
+    // ssh finds ~/.ssh through the passwd entry, not $HOME.
+    sh(c, "mkdir -p $HOME/.ssh && printf 'Host probe\\n  Port 2222\\n' > $HOME/.ssh/config").await;
+    assert_eq!(sh(c, "ssh -G probe | grep '^port '").await, "port 2222");
+    assert_owned_by_project_owner(c, project.path()).await;
+    // Resuming readies the account again without complaint.
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    assert_eq!(sh(&t.0, "id -u").await, owner.uid().to_string());
 }
