@@ -329,6 +329,15 @@ pub fn base_tag(arch: &str) -> String {
     format!("{BASE_REPO}:{}", input_hash(&["base", BASE_CONTAINERFILE, arch]))
 }
 
+/// The container's main process: it only keeps the container running, and
+/// exits at once when the container is stopped. Commands run with `exec`.
+/// Not an interactive shell: that would read the image's startup files
+/// (`/etc/bash.bashrc`) on every start, which can change the container
+/// under commands run at the same moment. nvm's setup, for one, removes
+/// and recreates the link that puts node on `PATH`, so a
+/// `postCreateCommand` run right after start couldn't find node.
+pub const KEEPALIVE: [&str; 3] = ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"];
+
 /// One image to build: its tag and Containerfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageStep {
@@ -997,7 +1006,7 @@ impl Container {
     /// mounts, environment). A difference in any of them recreates it.
     fn container_label(&self, image: &str) -> String {
         let p = &self.profile;
-        let mut parts: Vec<String> = vec!["container".into(), image.into()];
+        let mut parts: Vec<String> = vec!["container".into(), image.into(), KEEPALIVE.join(" ")];
         let selinux = self.selinux();
         parts.extend(p.mounts.iter().map(|m| m.arg(selinux)));
         // The project's own relabel; only when on, so other hosts keep the
@@ -1497,7 +1506,8 @@ impl Container {
             }
             args.extend(["--user".into(), format!("{uid}:{gid}"), "-e".into(), format!("HOME={HOST_USER_HOME}")]);
         }
-        args.extend(["--workdir", WORKDIR, "-it", image, "/bin/bash"].map(String::from));
+        args.extend(["--workdir", WORKDIR, image].map(String::from));
+        args.extend(KEEPALIVE.iter().map(|a| a.to_string()));
         args
     }
 
@@ -2115,7 +2125,8 @@ exit 0
         assert!(label.starts_with("demo.options=memory=1024m;cpus=2;network=none;user=root;spec="), "{label}");
         assert!(!args.contains(&"--user".to_string()));
         assert!(args.contains(&"--memory=1024m".to_string()));
-        assert_eq!(&args[args.len() - 2..], ["img:1", "/bin/bash"]);
+        assert_eq!(&args[args.len() - 4..], ["img:1", KEEPALIVE[0], KEEPALIVE[1], KEEPALIVE[2]]);
+        assert!(!args.contains(&"-it".to_string()), "no terminal, no interactive shell as the main process");
     }
 
     #[test]
