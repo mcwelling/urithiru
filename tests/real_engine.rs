@@ -251,3 +251,86 @@ async fn a_typical_devcontainer_json_works_once_trusted() {
     assert_eq!(sh(c, "cat /tmp/starts").await, "start\nstart");
     assert!(c.exec("test -e /tmp/created", Duration::from_secs(10), &CancellationToken::new()).await.unwrap().code == Some(1));
 }
+
+/// Phase 4's done condition: an agent that isn't Syl asks for protoc
+/// mid-session through `urithiru mcp`, gets it within seconds, and is left
+/// with a reviewable change to the spec.
+#[tokio::test]
+#[ignore]
+async fn an_agent_adds_protoc_mid_session_over_mcp() {
+    use std::io::{BufRead, BufReader, Write};
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("mise.toml"), "[tools]\nnode = \"20\" # LTS\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_urithiru");
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(bin)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["--project", project.path().to_str().unwrap(), "--prefix", "urithiru-test", "--engine", &engine.to_string(), "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    // Removed at the end whatever happens.
+    let _cleanup = Throwaway(Container::new(project.path(), Profile::new("urithiru-test", state.path().join("x"))).with_engine(engine));
+
+    cli(&["start"]);
+    // Not usable yet. (Its shim may exist from another project; that's
+    // not the same as protoc running here.)
+    let missing = cli(&["exec", "--", "sh", "-c", "protoc --version >/dev/null 2>&1 && echo yes || echo no"]);
+    assert_eq!(missing["stdout"].as_str().unwrap().trim(), "no");
+
+    let mut mcp = std::process::Command::new(bin)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["--project", project.path().to_str().unwrap(), "--prefix", "urithiru-test", "--engine", &engine.to_string(), "mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+    let mut call = |msg: serde_json::Value| {
+        writeln!(stdin, "{msg}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    call(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "some-agent", "version": "1"}}}));
+    let started = std::time::Instant::now();
+    let r = call(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "env_add", "arguments": {"name": "protoc"}}}));
+    let took = started.elapsed();
+    eprintln!("env_add protoc took {took:?}");
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let added: serde_json::Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(added["kind"], "tool");
+    let version = added["version"].as_str().unwrap().to_string();
+    let diff = added["diff"].as_str().unwrap();
+    assert!(diff.contains(&format!("+protoc = \"{version}\"")), "{diff}");
+    assert!(diff.contains(" node = \"20\" # LTS"), "the rest of mise.toml is kept: {diff}");
+    assert!(took < Duration::from_secs(60), "{took:?}");
+
+    let has = cli(&["exec", "protoc --version"]);
+    assert!(has["stdout"].as_str().unwrap().starts_with("libprotoc "), "{has}");
+    // The project's files aren't changed: the diff is a proposal.
+    assert_eq!(std::fs::read_to_string(project.path().join("mise.toml")).unwrap(), "[tools]\nnode = \"20\" # LTS\n");
+
+    // A Debian package goes through apt, and its change is to urithiru.toml.
+    let r = call(serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "env_add", "arguments": {"name": "tree", "kind": "package"}}}));
+    let added: serde_json::Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(added["kind"], "package", "{r}");
+    assert!(added["diff"].as_str().unwrap().contains("+packages = [\"tree\"]"), "{added}");
+    cli(&["exec", "tree --version"]);
+    drop(stdin);
+    mcp.wait().unwrap();
+
+    // A restart keeps the tool switched on.
+    cli(&["stop"]);
+    cli(&["start"]);
+    assert!(cli(&["exec", "protoc --version"])["stdout"].as_str().unwrap().starts_with("libprotoc "));
+    let shown = cli(&["env", "show"]);
+    assert!(shown["runtimes"]["added_this_session"].to_string().contains("protoc"), "{shown}");
+}
