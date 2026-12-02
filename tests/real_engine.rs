@@ -176,3 +176,23 @@ async fn declared_runtimes_are_installed_once_and_shared() {
     assert!(!gone.iter().any(|d| d.contains("/node/20.") || d.contains("/go/1.22.") || d.contains("/python/3.12.")), "{gone:?}");
     drop(ta);
 }
+
+/// Phase 3's packages half: a project needing libpq-dev and
+/// protobuf-compiler builds with one line of config.
+#[tokio::test]
+#[ignore]
+async fn a_package_list_is_one_layer() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mut profile = Profile::new("urithiru-test", state.path().join("marker"));
+    profile.packages = vec!["libpq-dev".into(), "protobuf-compiler".into()];
+    let c = Container::new(project.path(), profile).with_engine(engine);
+    let t = Throwaway(c);
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    let c = &t.0;
+    assert!(sh(c, "protoc --version").await.starts_with("libprotoc "));
+    assert!(!sh(c, "pkg-config --modversion libpq").await.is_empty());
+    let installed = sh(c, "dpkg-query -W -f '${Package} ${Status}\\n' libpq-dev protobuf-compiler").await;
+    assert_eq!(installed, "libpq-dev install ok installed\nprotobuf-compiler install ok installed");
+}

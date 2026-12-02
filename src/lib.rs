@@ -235,6 +235,11 @@ pub struct Profile {
     /// `go.mod`...) into the shared volume and mount it, read-only. On by
     /// default; only with Urithiru's own base, which carries mise.
     pub runtimes: bool,
+    /// Debian packages the project needs (`libpq-dev`, `protobuf-compiler`),
+    /// installed with apt as one layer on top of the profile's image. The
+    /// base's apt sources are a pinned snapshot, so a list always gives the
+    /// same packages. Projects asking for the same list share the image.
+    pub packages: Vec<String>,
 }
 
 impl Profile {
@@ -253,6 +258,7 @@ impl Profile {
             marker: marker.into(),
             legacy_name: None,
             runtimes: true,
+            packages: Vec::new(),
         }
     }
 }
@@ -323,18 +329,78 @@ pub fn image_plan(profile: &Profile, arch: &str) -> (String, Vec<ImageStep>) {
             tag
         }
     };
-    let Some(setup) = &profile.setup else {
-        return (base, steps);
+    let mut image = base;
+    if let Some(setup) = &profile.setup {
+        let tag = format!("{}:{}", profile.image_repo, input_hash(&["layer", &image, setup, arch]));
+        // The exec form with a JSON string runs the script exactly as
+        // written, newlines and quotes included.
+        let containerfile = format!(
+            "FROM {image}\nRUN [\"/bin/bash\", \"-c\", {}]\n",
+            serde_json::Value::String(format!("set -e\n{setup}"))
+        );
+        steps.push(ImageStep { tag: tag.clone(), containerfile });
+        image = tag;
+    }
+    let packages = normalized_packages(&profile.packages);
+    if !packages.is_empty() {
+        let mut parts = vec!["packages", image.as_str(), arch];
+        parts.extend(packages.iter().map(String::as_str));
+        let tag = format!("{}:{}", profile.image_repo, input_hash(&parts));
+        // The names are arguments, not shell: `--` ends apt's options, and
+        // each name has passed `check_packages`.
+        let mut run = vec![
+            "/bin/bash".to_string(),
+            "-c".to_string(),
+            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update; \
+             apt-get install -y --no-install-recommends -- \"$@\"; rm -rf /var/lib/apt/lists/*"
+                .to_string(),
+            "packages".to_string(),
+        ];
+        run.extend(packages);
+        let containerfile = format!("FROM {image}\nRUN {}\n", serde_json::Value::from(run));
+        steps.push(ImageStep { tag: tag.clone(), containerfile });
+        image = tag;
+    }
+    (image, steps)
+}
+
+/// A profile's package list, sorted and without repeats, so the order it
+/// was written in doesn't change the image.
+fn normalized_packages(packages: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = packages.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Whether `name` is a Debian package name, optionally with a version
+/// (`libpq-dev`, `protobuf-compiler=3.21.12-11`): lowercase letters,
+/// digits and `+ - .`, starting with a letter or digit. Anything else (an
+/// apt option such as `-o...`, a path, shell) is refused.
+pub fn is_package_name(name: &str) -> bool {
+    let (pkg, version) = match name.split_once('=') {
+        Some((p, v)) => (p, Some(v)),
+        None => (name, None),
     };
-    let tag = format!("{}:{}", profile.image_repo, input_hash(&["layer", &base, setup, arch]));
-    // The exec form with a JSON string runs the script exactly as written,
-    // newlines and quotes included.
-    let containerfile = format!(
-        "FROM {base}\nRUN [\"/bin/bash\", \"-c\", {}]\n",
-        serde_json::Value::String(format!("set -e\n{setup}"))
-    );
-    steps.push(ImageStep { tag: tag.clone(), containerfile });
-    (tag, steps)
+    let pkg_ok = pkg.len() >= 2
+        && pkg.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && pkg.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c));
+    let version_ok = version.is_none_or(|v| {
+        !v.is_empty()
+            && v.starts_with(|c: char| c.is_ascii_digit())
+            && v.chars().all(|c| c.is_ascii_alphanumeric() || ".+~:-".contains(c))
+    });
+    pkg_ok && version_ok
+}
+
+/// The names in `packages` that aren't Debian package names.
+pub fn check_packages(packages: &[String]) -> Result<(), String> {
+    let bad: Vec<&str> = packages.iter().map(|p| p.trim()).filter(|p| !p.is_empty() && !is_package_name(p)).collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not Debian package names: {}", bad.join(", ")))
+    }
 }
 
 /// Captured output of a finished command.
@@ -1108,6 +1174,7 @@ impl Container {
     /// Build whatever of the profile's image is missing, and return its tag.
     /// Images that exist are reused: their tags name their inputs.
     pub fn build_image(&self, progress: &dyn Fn(&str)) -> anyhow::Result<String> {
+        check_packages(&self.profile.packages).map_err(anyhow::Error::msg)?;
         let (image, steps) = image_plan(&self.profile, &self.arch());
         for step in steps {
             if self.image_exists(&step.tag) {
@@ -2157,5 +2224,56 @@ exit 0
         assert!(c.sync_runtimes(&|m| msgs.borrow_mut().push(m.to_string())).is_none());
         assert!(msgs.borrow().iter().any(|m| m.contains("node@20") && m.contains("network is off")), "{:?}", msgs.borrow());
         assert!(!std::fs::read_to_string(&log).unwrap().contains("run --rm --user 0 "));
+    }
+
+    #[test]
+    fn package_names_are_debian_names_only() {
+        for ok in ["libpq-dev", "protobuf-compiler", "g++", "libc6.1", "7zip", "protobuf-compiler=3.21.12-11", "a1=1:2.3~rc1+b2"] {
+            assert!(is_package_name(ok), "{ok}");
+        }
+        for bad in ["", "-oAPT::Get::foo=1", "--allow-unauthenticated", "x", "Libpq", "pkg;rm -rf /", "../evil.deb", "pkg=", "pkg=$(id)", "a b"] {
+            assert!(!is_package_name(bad), "{bad}");
+        }
+        assert!(check_packages(&["libpq-dev".into(), " ".into()]).is_ok());
+        assert_eq!(check_packages(&["-o x".into(), "jq".into()]).unwrap_err(), "not Debian package names: -o x");
+    }
+
+    #[test]
+    fn packages_are_one_layer_on_top_shared_by_equal_lists() {
+        let mut p = Profile::new("demo", "/m");
+        p.setup = Some("true".into());
+        let (layer, _) = image_plan(&p, "arm64");
+        p.packages = vec!["protobuf-compiler".into(), "libpq-dev".into()];
+        let (image, steps) = image_plan(&p, "arm64");
+        assert_eq!(steps.len(), 3);
+        assert!(steps[2].containerfile.starts_with(&format!("FROM {layer}\n")), "{}", steps[2].containerfile);
+        let run = steps[2].containerfile.lines().nth(1).unwrap().strip_prefix("RUN ").unwrap();
+        let argv: Vec<String> = serde_json::from_str(run).unwrap();
+        assert_eq!(&argv[3..], ["packages", "libpq-dev", "protobuf-compiler"]);
+        assert!(argv[2].contains("install -y --no-install-recommends -- \"$@\""));
+        // The order and repeats don't matter; the list does.
+        p.packages = vec!["libpq-dev".into(), "protobuf-compiler".into(), "libpq-dev".into()];
+        assert_eq!(image_plan(&p, "arm64").0, image);
+        p.packages = vec!["libpq-dev".into()];
+        assert_ne!(image_plan(&p, "arm64").0, image);
+        // No setup: packages go straight on the base.
+        let mut bare = Profile::new("demo", "/m");
+        bare.packages = vec!["jq".into()];
+        let (_, steps) = image_plan(&bare, "amd64");
+        assert_eq!(steps.len(), 2);
+        assert!(steps[1].containerfile.starts_with("FROM urithiru-base:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_package_name_stops_the_build_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        let mut p = Profile::new("demo", dir.path().join("marker"));
+        p.packages = vec!["-oAPT::Get::AllowUnauthenticated=1".into()];
+        let c = Container::new(dir.path(), p).with_podman(&bin);
+        let err = c.build_image(&|_| {}).unwrap_err().to_string();
+        assert!(err.contains("not Debian package names"), "{err}");
+        assert!(!std::fs::read_to_string(&log).unwrap_or_default().contains("build "));
     }
 }
