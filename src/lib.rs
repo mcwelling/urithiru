@@ -646,24 +646,87 @@ fn tombstone_check() -> String {
 ///
 /// It first leaves a tombstone, so a command the engine hasn't started yet
 /// never runs (see [`tombstone_check`]). Then it scans `/proc` until a pass
-/// kills nothing: a process forked during a pass, after the list of pids was
+/// finds nothing: a process forked during a pass, after the list of pids was
 /// read, is found by the next one. A process the kernel can't kill at once
 /// (stuck in the kernel) would keep every pass busy, so passes stop at 1,000;
 /// the caller stops waiting after 10 s either way. Tombstones older than an
 /// hour are removed.
+///
+/// The scan kills through a pidfd when the container has a python3 that can
+/// ([`pidfd_scan`]), so a pid that's reused during the scan is never hit
+/// (P8). Otherwise it falls back to [`shell_scan`], which only narrows that
+/// window.
 fn kill_tagged_script(tag: &str) -> String {
     format!(
         ": > '{TOMBSTONE_PREFIX}{tag}'; \
          find /tmp -maxdepth 1 -name '.urithiru-cancelled.*' -mmin +60 -delete 2>/dev/null; \
+         {} 2>/dev/null || {{ {}; }}; true",
+        pidfd_scan(tag),
+        shell_scan(tag)
+    )
+}
+
+/// The scan in Python, killing through a pidfd. It opens a pidfd for each
+/// pid first and only then reads the pid's environment. A signal sent
+/// through the pidfd reaches its process only while that process is alive,
+/// and then the environment read before it was that process's own: so only
+/// a tagged process is ever killed, even if its pid is freed and reused
+/// meanwhile. Exits 3, before killing anything, where pidfds aren't
+/// available (Python before 3.9, Linux before 5.3).
+const PIDFD_SCAN: &str = r#"import os, signal, sys
+try:
+    os.close(os.pidfd_open(os.getpid()))
+    send = signal.pidfd_send_signal
+except (AttributeError, OSError):
+    sys.exit(3)
+want = sys.argv[1].encode()
+for _ in range(1000):
+    found = False
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            fd = os.pidfd_open(int(name))
+        except OSError:
+            continue
+        try:
+            with open("/proc/" + name + "/environ", "rb") as f:
+                if want in f.read().split(b"\0"):
+                    found = True
+                    send(fd, signal.SIGKILL)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    if not found:
+        break
+"#;
+
+fn pidfd_scan(tag: &str) -> String {
+    format!("python3 -c {} {}", shell_quote(PIDFD_SCAN), shell_quote(&format!("{EXEC_TAG}={tag}")))
+}
+
+/// The scan in `/bin/sh`, for containers without a usable python3. It reads
+/// a process's start time before matching its environment and again just
+/// before the kill, and kills only if the two agree. That narrows a pid
+/// reuse to the moment between the second read and the kill, but doesn't
+/// rule it out (A10).
+fn shell_scan(tag: &str) -> String {
+    format!(
+        "start_of() {{ st=; read -r s 2>/dev/null < \"/proc/$1/stat\" || return 1; \
+           s=${{s##*) }}; set -- $s; st=${{20}}; [ -n \"$st\" ]; }}; \
          found=1; passes=0; \
          while [ $found = 1 ] && [ $passes -lt 1000 ]; do \
            found=0; passes=$((passes + 1)); \
-           for f in /proc/[0-9]*/environ; do \
-             if tr '\\0' '\\n' < \"$f\" 2>/dev/null | grep -qxF '{EXEC_TAG}={tag}'; then \
-               p=${{f#/proc/}}; kill -KILL \"${{p%/environ}}\" 2>/dev/null && found=1; \
+           for d in /proc/[0-9]*; do \
+             p=${{d#/proc/}}; \
+             start_of \"$p\" || continue; a=$st; \
+             if tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null | grep -qxF '{EXEC_TAG}={tag}'; then \
+               found=1; \
+               start_of \"$p\" && [ \"$st\" = \"$a\" ] && kill -KILL \"$p\" 2>/dev/null; \
              fi; \
            done; \
-         done; true"
+         done"
     )
 }
 
@@ -2282,11 +2345,10 @@ exit 0
         assert_eq!(parse_oom_kills(""), None);
     }
 
-    /// Runs the script for real on the host, where there is a /proc: a
+    /// Runs `script` for real on the host, where there is a /proc: a
     /// tagged process in its own session dies, an untagged one lives.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn kill_script_kills_tagged_processes_even_in_another_session() {
+    fn kills_only_tagged_processes(script: fn(&str) -> String) {
         use std::process::Command;
         let tag = new_exec_tag();
         let mut tagged = Command::new("setsid")
@@ -2296,12 +2358,42 @@ exit 0
             .unwrap();
         let mut other = Command::new("sleep").arg("30").env(EXEC_TAG, "someone-else").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        let st = Command::new("/bin/sh").args(["-c", &kill_tagged_script(&tag)]).status().unwrap();
-        assert!(st.success());
+        let st = Command::new("/bin/sh").args(["-c", &script(&tag)]).status().unwrap();
+        let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
+        assert!(st.success(), "{st}");
         let status = tagged.wait().unwrap();
         assert!(!status.success(), "the tagged process should have been killed");
         assert!(other.try_wait().unwrap().is_none(), "the untagged one should still run");
         let _ = other.kill();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_script_kills_tagged_processes_even_in_another_session() {
+        kills_only_tagged_processes(kill_tagged_script);
+    }
+
+    /// The pidfd scan itself works here (it exits 0, so the shell scan
+    /// didn't take over).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pidfd_scan_kills_only_tagged_processes() {
+        kills_only_tagged_processes(pidfd_scan);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shell_scan_kills_only_tagged_processes() {
+        kills_only_tagged_processes(shell_scan);
+    }
+
+    /// Where there are no pidfds, the pidfd scan gives up before killing
+    /// anything, so the shell scan takes over.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn without_pidfds_the_pidfd_scan_gives_way() {
+        let Ok(st) = std::process::Command::new("/bin/sh").args(["-c", &pidfd_scan("0-0-0")]).status() else { return };
+        assert_eq!(st.code(), Some(3), "it gave up, rather than failing some other way");
     }
 
     /// Runs `argv` behind the tombstone check, as an exec tagged `tag` would.
@@ -2334,11 +2426,10 @@ exit 0
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|$HOME|");
     }
 
-    /// P7: processes a command forks while the cleanup scans are killed too.
+    /// P7: processes a command forks while `script` scans are killed too.
     /// A single scan misses every child forked after it listed `/proc`.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn processes_forked_during_the_scan_are_killed_too() {
+    fn forked_processes_are_all_killed(script: fn(&str) -> String) {
         use std::process::Command;
         let tag = new_exec_tag();
         let tagged = |tag: &str| -> Vec<i32> {
@@ -2359,8 +2450,7 @@ exit 0
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        let st = Command::new("/bin/sh").args(["-c", &kill_tagged_script(&tag)]).status().unwrap();
-        assert!(st.success());
+        let st = Command::new("/bin/sh").args(["-c", &script(&tag)]).status().unwrap();
         let _ = forker.wait();
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
         let left = tagged(&tag);
@@ -2368,7 +2458,26 @@ exit 0
             // SAFETY: a signal to a pid this test's own command started.
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
+        assert!(st.success(), "{st}");
         assert!(left.is_empty(), "tagged processes survived the cleanup: {left:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processes_forked_during_the_scan_are_killed_too() {
+        forked_processes_are_all_killed(kill_tagged_script);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pidfd_scan_kills_forked_processes_too() {
+        forked_processes_are_all_killed(pidfd_scan);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shell_scan_kills_forked_processes_too() {
+        forked_processes_are_all_killed(shell_scan);
     }
 
     #[test]
@@ -2376,6 +2485,9 @@ exit 0
         let s = kill_tagged_script("123-4-5");
         assert!(s.contains("grep -qxF 'URITHIRU_EXEC=123-4-5'"));
         assert!(s.contains("kill -KILL"));
+        assert!(s.contains(" 'URITHIRU_EXEC=123-4-5' 2>/dev/null || {"), "the pidfd scan gets the tag: {s}");
+        let parses = std::process::Command::new("/bin/sh").args(["-n", "-c", &s]).status().unwrap();
+        assert!(parses.success(), "the script doesn't parse: {s}");
     }
 
     #[test]
