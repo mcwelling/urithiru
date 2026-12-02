@@ -84,12 +84,12 @@ fn close_if_inherited(fd: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
-    use std::os::fd::FromRawFd;
-    use std::process::Stdio;
+    #[cfg(target_vendor = "apple")]
+    use std::{io::Read, os::fd::FromRawFd, process::Stdio};
 
     /// A pipe without close-on-exec, as one is for a moment on macOS while
     /// another thread is making it.
+    #[cfg(target_vendor = "apple")]
     fn leaky_pipe() -> (std::fs::File, std::fs::File) {
         let mut fds = [0; 2];
         // SAFETY: two fresh descriptors, each owned by one File.
