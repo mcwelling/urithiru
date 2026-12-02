@@ -116,7 +116,7 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 3 · done when this lands</div>
+<div class="label">Phase 3 · done</div>
 <h3>System packages and devcontainer.json</h3>
 <p>Built in two PRs.</p>
 <ul>
@@ -141,8 +141,15 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 4</div>
+<div class="label">Phase 4 · done when this lands</div>
 <h3>CLI and MCP server</h3>
+<p>Decided while building it:</p>
+<ul>
+  <li>System packages live in <code>urithiru.toml</code> at the project root, read for every caller. Tools stay in <code>mise.toml</code>.</li>
+  <li><code>env_add</code> installs into the running container: a tool from mise's registry through the shared volume, switched on beside mise's system config, or a Debian package with apt. It proposes a diff and never edits the project.</li>
+  <li>The CLI's argument parsing and the MCP server are hand-written, with no new dependencies beyond <code>toml_edit</code>.</li>
+  <li>Done-condition check: over MCP, <code>env_add protoc</code> took 5 seconds into a fresh volume and 1 second when another project already had it.</li>
+</ul>
 <ul>
   <li>A <code>urithiru</code> binary with <code>start</code>, <code>exec</code>, <code>env show</code>, <code>env build</code>, <code>env add</code>, <code>env prune</code> and <code>stop</code>. Each supports <code>--json</code>, so harnesses in any language can drive it.</li>
   <li><code>urithiru mcp</code>: an MCP server with <code>env_show</code> and <code>env_add</code>. Bondsmith passes it to every agent through ACP's <code>session/new</code> <code>mcpServers</code>, so Claude Code or Codex can install a tool mid-session through the same read-only path.</li>

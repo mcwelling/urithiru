@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 pub mod devcontainer;
+pub mod env;
+pub mod mcp;
 pub mod runtimes;
 pub use runtimes::InstallReport;
 use tokio_util::sync::CancellationToken;
@@ -584,6 +586,8 @@ pub struct Container {
     /// Out-of-memory kills counted so far (`u64::MAX` before the first
     /// count), to tell when a command lost processes to the memory limit.
     oom_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Why the project's `urithiru.toml` couldn't be used, if it couldn't.
+    spec_error: Option<String>,
 }
 
 /// Counter in each exec's environment, so the processes a command started
@@ -811,11 +815,21 @@ impl Container {
     /// The container for `project_dir`, shaped by `profile`. The path is
     /// canonicalised so the name is stable however the directory was
     /// reached.
+    /// The project's `urithiru.toml` packages are added to the profile's.
     pub fn new(project_dir: &Path, profile: Profile) -> Self {
         let dir = project_dir
             .canonicalize()
             .unwrap_or_else(|_| project_dir.to_path_buf());
+        let mut profile = profile;
+        let spec_error = match env::read_spec(&dir) {
+            Ok(pkgs) => {
+                profile.packages.extend(pkgs);
+                None
+            }
+            Err(e) => Some(e),
+        };
         Container {
+            spec_error,
             name: name_for(&profile.name_prefix, &dir),
             profile: std::sync::Arc::new(profile),
             project_dir: dir,
@@ -1051,6 +1065,19 @@ impl Container {
         runtimes::project_specs(&json, go_mod.as_deref())
     }
 
+    /// Which of `specs` the shared volume doesn't have, asked offline in the
+    /// container.
+    fn missing_runtimes(&self, specs: &[String]) -> Vec<String> {
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let check = format!("bash -c {} check {}", shell_quote(runtimes::CHECK_SCRIPT), specs.iter().map(|s| shell_quote(s)).collect::<Vec<_>>().join(" "));
+        match self.exec_sync(&check) {
+            Ok(out) => runtimes::parse_missing(&out.stdout),
+            Err(_) => specs.to_vec(),
+        }
+    }
+
     /// Install what the project declares and the shared volume lacks, and
     /// keep the project's usage record fresh. Problems are reported through
     /// `progress`, not returned: the container works without them.
@@ -1060,11 +1087,7 @@ impl Container {
         if specs.is_empty() {
             return None;
         }
-        let check = format!("bash -c {} check {}", shell_quote(runtimes::CHECK_SCRIPT), specs.iter().map(|s| shell_quote(s)).collect::<Vec<_>>().join(" "));
-        let missing = match self.exec_sync(&check) {
-            Ok(out) => runtimes::parse_missing(&out.stdout),
-            Err(_) => specs.clone(),
-        };
+        let missing = self.missing_runtimes(&specs);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let record = std::fs::read_to_string(self.runtimes_record_path()).ok();
         if !runtimes::needs_installer(&specs, &missing, record.as_deref(), now) {
@@ -1515,6 +1538,9 @@ impl Container {
         progress(&format!("Starting a container for {}", self.project_dir.to_string_lossy()));
         if let Some(w) = self.engine_warning() {
             progress(&format!("Warning: {w}"));
+        }
+        if let Some(e) = &self.spec_error {
+            progress(&format!("{e}; its packages are left out."));
         }
         self.report_devcontainer(progress);
         let image = self.build_image(progress)?;

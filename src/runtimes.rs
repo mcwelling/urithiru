@@ -76,10 +76,29 @@ pub fn go_mod_version(text: &str) -> Option<String> {
 /// the `go.mod` version, or removes it when there is none. The version has
 /// passed [`go_mod_version`], so it is only digits and dots.
 pub fn system_config_script(go: Option<&str>) -> String {
-    match go.filter(|v| is_version(v)) {
-        Some(v) => format!("mkdir -p /etc/mise && printf '[tools]\\ngo = \"{v}\"\\n' > /etc/mise/config.toml"),
-        None => "rm -f /etc/mise/config.toml".to_string(),
-    }
+    let go = match go.filter(|v| is_version(v)) {
+        Some(v) => format!(" printf 'go = \"{v}\"\\n';"),
+        None => String::new(),
+    };
+    format!("mkdir -p /etc/mise && {{ printf '[tools]\\n';{go} cat {ADDED} 2>/dev/null; }} > /etc/mise/config.toml")
+}
+
+/// Tools `env add` switched on in a container, one `"tool" = "version"`
+/// line each, kept beside mise's system config so they survive the rewrite
+/// above on every start. Until the proposed change to `mise.toml` is
+/// accepted, they live only in this container.
+pub const ADDED: &str = "/etc/mise/urithiru-added";
+
+/// Whether `s` is safe as a tool name in a TOML key and a shell argument:
+/// `protoc`, `aqua:bufbuild/buf`, `npm:@scope/pkg` aren't all allowed
+/// backends, but they are well-formed names.
+pub fn is_tool_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || ":/@._-".contains(c)) && !s.starts_with('-')
+}
+
+/// Whether `s` is a version mise could have printed: `29.3`, `1.7.1-rc1`.
+pub fn is_tool_version(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || ".+_-".contains(c))
 }
 
 fn is_version(v: &str) -> bool {
@@ -298,9 +317,13 @@ mod tests {
     fn go_mod_goes_into_the_system_config() {
         assert_eq!(
             system_config_script(Some("1.22")),
-            r#"mkdir -p /etc/mise && printf '[tools]\ngo = "1.22"\n' > /etc/mise/config.toml"#
+            r#"mkdir -p /etc/mise && { printf '[tools]\n'; printf 'go = "1.22"\n'; cat /etc/mise/urithiru-added 2>/dev/null; } > /etc/mise/config.toml"#
         );
-        assert_eq!(system_config_script(None), "rm -f /etc/mise/config.toml");
-        assert_eq!(system_config_script(Some("1.2'; rm -rf /")), "rm -f /etc/mise/config.toml");
+        assert!(!system_config_script(None).contains("go ="));
+        assert!(!system_config_script(Some("1.2'; rm -rf /")).contains("rm -rf"));
+        assert!(system_config_script(None).contains("cat /etc/mise/urithiru-added"), "added tools survive a restart");
+        assert!(is_tool_name("protoc") && is_tool_name("aqua:bufbuild/buf"));
+        assert!(!is_tool_name("x; rm") && !is_tool_name("-oops") && !is_tool_name(""));
+        assert!(is_tool_version("29.3") && !is_tool_version("1\"]"));
     }
 }

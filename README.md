@@ -10,6 +10,34 @@ It began as the container layer of [Syl](https://github.com/mcwelling/Sylphrena)
 
 Early. The library is what Syl uses in production. The toolchain work (giving each project the right languages and libraries) is planned; see [docs/roadmap.html](docs/roadmap.html).
 
+## Command line and MCP
+
+The `urithiru` binary drives one project's container, for any harness. Every command takes `--json`.
+
+```sh
+urithiru start                      # build what's missing, start or resume
+urithiru exec -- cargo test         # run a command in it
+urithiru env show                   # image, packages, runtimes, devcontainer
+urithiru env add protoc             # install now; prints the diff that keeps it
+urithiru env add libpq-dev --kind package
+urithiru env build                  # build the image only
+urithiru env prune --dry-run        # runtimes no project has used in 90 days
+urithiru stop
+urithiru mcp                        # MCP server (stdio): env_show, env_add
+```
+
+`urithiru mcp` gives any agent, not just Syl, two tools. `env_show` reports what the container has. `env_add` installs a missing tool or Debian package into the running container right away. A tool from mise's registry, such as `protoc`, `jq` or `terraform`, arrives in seconds through the shared runtimes volume, checksummed; anything else goes through apt. It returns a diff to `mise.toml` (tools) or `urithiru.toml` (packages) that would make the change permanent. The project's files aren't touched: the agent shows the diff to its user. Until the diff is applied, a recreated container won't have the addition. A harness such as Bondsmith starts `urithiru mcp --project DIR` next to each agent and passes it in ACP's `session/new` `mcpServers`.
+
+### urithiru.toml
+
+System packages a project needs, read for every caller and added to the profile's own list:
+
+```toml
+packages = ["libpq-dev", "protobuf-compiler"]
+```
+
+Runtimes stay in `mise.toml` and the other files mise reads.
+
 ## Use
 
 ```toml
