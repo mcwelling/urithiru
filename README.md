@@ -23,6 +23,8 @@ urithiru env add libpq-dev --kind package
 urithiru env check -- cargo build   # environment's fault or the code's? (exit 0/1/3/4)
 urithiru env build                  # build the image only
 urithiru env prune --dry-run        # runtimes no project has used in 90 days
+urithiru env bake --save env.tar    # the image with its runtimes inside
+urithiru --image TAG start          # run a baked image as it is
 urithiru stop
 urithiru mcp                        # MCP server (stdio): env_show, env_check, env_add
 ```
@@ -47,6 +49,19 @@ urithiru mcp                        # MCP server (stdio): env_show, env_check, e
 - **Suggestions:** a suggestion is `high` confidence when the name comes from Urithiru's table of common commands, headers and libraries, and a `guess` otherwise (`-lfoo` becomes `libfoo-dev`).
 - **Nothing is installed.** An agent, or you, decides whether to run the suggested `env add`.
 - **Over MCP,** the same check is the `env_check` tool.
+
+### Baking
+
+`urithiru env bake` builds the project's image with the runtimes it declares installed inside, using the same allow-list as the shared volume (core and aqua), and with its `go.mod` version switched on. It's tagged `<repo>-baked:<hash>` and can be written to a tarball (`--save FILE`) or pushed (`--push REF`; log in with your engine first).
+
+A baked image needs neither the network nor the runtimes volume. It's never used unless asked for: `urithiru --image TAG start`, or `Profile::image_override`. For CI:
+
+```sh
+urithiru env bake --save env.tar          # once, wherever the spec changes
+docker load -i env.tar                    # in CI, or on a teammate's machine
+urithiru --image urithiru-ready-baked:<hash> --network none start
+urithiru exec -- make test
+```
 
 ### urithiru.toml
 

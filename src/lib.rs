@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
+pub mod bake;
 pub mod check;
 pub mod devcontainer;
 pub mod env;
@@ -253,6 +254,10 @@ pub struct Profile {
     /// The caller's user has trusted this devcontainer.json (its
     /// [`devcontainer::Devcontainer::fingerprint`]).
     pub devcontainer_trusted: bool,
+    /// Run this image as it is, such as a baked one ([`Container::bake`]):
+    /// nothing is built and the runtimes volume isn't mounted, since a baked
+    /// image carries its runtimes.
+    pub image_override: Option<String>,
 }
 
 impl Profile {
@@ -282,6 +287,7 @@ impl Profile {
             packages: Vec::new(),
             devcontainer: None,
             devcontainer_trusted: false,
+            image_override: None,
         }
     }
 }
@@ -365,6 +371,9 @@ pub enum StepBuild {
 /// images to build if missing. Pure, so the tags can be checked without an
 /// engine.
 pub fn image_plan(profile: &Profile, arch: &str) -> (String, Vec<ImageStep>) {
+    if let Some(img) = &profile.image_override {
+        return (img.clone(), Vec::new());
+    }
     let mut steps = Vec::new();
     let base = if let Some(dc) = profile.active_devcontainer() {
         devcontainer_steps(profile, dc, arch, &mut steps)
@@ -1045,7 +1054,10 @@ impl Container {
     }
 
     fn runtimes_enabled(&self) -> bool {
-        self.profile.runtimes && self.profile.base_image.is_none() && self.profile.active_devcontainer().is_none()
+        self.profile.runtimes
+            && self.profile.base_image.is_none()
+            && self.profile.image_override.is_none()
+            && self.profile.active_devcontainer().is_none()
     }
 
     /// The host-side note of this project's last usage record.
