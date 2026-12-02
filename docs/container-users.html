@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Container Users on Linux</title>
+<meta name="description" content="How the root-owned-files and container-root problem is usually solved on Linux, what counts as best practice, and how Urithiru compares.">
+<style>
+:root {
+  --bg: #fbfaf7; --surface: #ffffff; --surface-2: #f3f1ec; --text: #1d1c1a; --muted: #6b6760;
+  --border: #e4e0d8; --accent: #2f6fb3; --good: #1f7a4d; --warn: #9a5b00; --code-bg: #f1eee8;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #151514; --surface: #1d1d1b; --surface-2: #252522; --text: #ebe8e2; --muted: #a19c93;
+    --border: #34332f; --accent: #7fb0e6; --good: #6fd09c; --warn: #e0a54a; --code-bg: #262521;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #151514; --surface: #1d1d1b; --surface-2: #252522; --text: #ebe8e2; --muted: #a19c93;
+  --border: #34332f; --accent: #7fb0e6; --good: #6fd09c; --warn: #e0a54a; --code-bg: #262521;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 40px 16px 64px; }
+h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 6px; }
+h2 { font-size: 1.3rem; margin: 40px 0 10px; padding-top: 12px; border-top: 1px solid var(--border); }
+h3 { font-size: 1.05rem; margin: 22px 0 6px; }
+p, li { max-width: 72ch; }
+.meta { color: var(--muted); font-size: 0.9rem; margin: 0 0 24px; }
+a { color: var(--accent); }
+code { font-family: ui-monospace, Menlo, monospace; font-size: 0.88em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+.callout { background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 10px; padding: 12px 18px; margin: 16px 0; }
+.callout.warn { border-left-color: var(--warn); }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); margin: 12px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; min-width: 640px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+th { background: var(--surface-2); }
+tr:last-child td { border-bottom: none; }
+.yes { color: var(--good); font-weight: 600; }
+.no { color: var(--warn); font-weight: 600; }
+.inferred { color: var(--muted); font-style: italic; }
+ol li, ul li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Container users on Linux</h1>
+<p class="meta">Research note, 2 December 2026 · for Urithiru's host-user mode (urithiru#3)</p>
+
+<p>Two separate problems tend to get lumped together as "the root problem":</p>
+<ul>
+  <li><strong>Ownership.</strong> Files a container writes into a bind-mounted directory keep the uid they were written with. If that's root, they are root-owned on the host.</li>
+  <li><strong>Isolation.</strong> If root in the container is root on the host, escaping the container gives root on the machine.</li>
+</ul>
+<p>The mechanisms below fix one or both. The consensus best practice fixes both at once with a <strong>user namespace</strong>, so that root in the container is an unprivileged user on the host.</p>
+
+<div class="callout">
+<strong>The short answer.</strong> Best practice is to run the engine rootless: rootless Podman, which is its default, or Docker's rootless mode. Root in the container is then your own user on the host, so files come out owned by you and an escape gets only your privileges. When a rootful daemon can't be avoided, the usual developer pattern is a named non-root user in the image whose uid is changed to match yours at start, typically with passwordless sudo. That is what VS Code dev containers do. Urithiru's host-user mode is a lighter version of that pattern, without sudo.
+</div>
+
+<h2>The mechanisms</h2>
+
+<h3>1. Rootless engines</h3>
+<p>The daemon (Docker) or each container (Podman) runs as your user, inside a user namespace built from your subordinate uid range (<code>/etc/subuid</code>). Container uid 0 is your uid. Container uid <em>n</em> is a subordinate uid from your range.</p>
+<ul>
+  <li><span class="yes">Ownership:</span> files written as container root are yours on the host. Docker's docs note that a bind-mounted folder appears owned by root inside the container in rootless mode, because your user <em>is</em> root there.</li>
+  <li><span class="yes">Isolation:</span> an escape lands as your user, not root.</li>
+  <li><span class="no">Catch:</span> a <em>non-root</em> user inside the container, such as uid 1000 in a typical image, maps to a subordinate uid like 100999 on the host. Its files belong to nobody you recognise. Podman's answer is <code>--userns=keep-id</code>, which maps your uid to the same uid inside.</li>
+  <li><span class="no">Catch, inferred and not verified here:</span> memory and CPU limits in rootless mode need cgroup v2 with systemd delegating the controllers to the user. Current Fedora and Ubuntu do this by default. Older hosts may refuse <code>--memory</code>.</li>
+</ul>
+
+<h3>2. Docker's <code>userns-remap</code></h3>
+<p>This is a daemon-wide setting. The daemon stays root, but containers run in a user namespace where container root is an unprivileged subordinate uid.</p>
+<ul>
+  <li><span class="yes">Isolation:</span> good.</li>
+  <li><span class="no">Ownership:</span> it doesn't help. Files appear on the host owned by the remapped subordinate uid, not by you. Guides suggest chowning host directories to that uid, or using ACLs.</li>
+  <li>It can't be combined with rootless mode, and it changes every container on the daemon. It's an operator setting, not something a tool like Urithiru can turn on.</li>
+</ul>
+
+<h3>3. <code>--user $(id -u):$(id -g)</code></h3>
+<p>The process runs with your numeric uid and gid, so files are yours. This is the simplest fix, and it's what Urithiru's host-user mode does on Docker. Its known rough edges are the ones Urithiru had to handle:</p>
+<ul>
+  <li>The uid has no passwd entry. ssh, and some other tools, refuse to run without one.</li>
+  <li><code>HOME</code> defaults to <code>/</code>, which isn't writable.</li>
+  <li>Root isn't available, so apt and anything installed under <code>/root</code> don't work.</li>
+</ul>
+<p>It only addresses ownership. On rootful Docker, an escape still reaches a daemon running as root.</p>
+
+<h3>4. Match the uid at start: the dev-container pattern</h3>
+<p>The image ships a named user (<code>vscode</code>, <code>dev</code>) at uid 1000. At start, that user's uid and gid are changed to match the host's. This is the mainstream answer for development containers:</p>
+<ul>
+  <li><strong>Dev Containers</strong> (<code>updateRemoteUserUID</code>, on by default): on Linux, when <code>remoteUser</code> or <code>containerUser</code> is set, it updates that user's uid and gid to match yours, so bind mounts don't have permission problems. It can't do this for root, and users report it misbehaving under Podman, where people often turn it off.</li>
+  <li><strong>fixuid:</strong> an entrypoint tool that does the same renumbering and fixes ownership of the user's files. The project says it is for development only, not production images.</li>
+  <li><strong>Entrypoint scripts plus gosu or su-exec:</strong> start as root, run <code>usermod</code>/<code>groupmod</code> to match the owner of the work directory (or <code>PUID</code>/<code>PGID</code> variables), then <code>exec gosu</code> to drop to that user.</li>
+</ul>
+<p>Images built this way usually give the user <strong>passwordless sudo</strong>, so the developer, or an agent, can still <code>apt-get install</code>. That brings root back inside the container, which matters for isolation only on a rootful daemon.</p>
+
+<h3>5. Idmapped mounts</h3>
+<p>Since Linux 5.12, a mount itself can translate uids, so a directory can appear inside with one owner and stay owned by another on the host. This is where the ecosystem is heading:</p>
+<ul>
+  <li>Podman has an <code>idmap</code> option on <code>-v</code> and <code>--mount</code>, supported only in rootful mode.</li>
+  <li>containerd 2 uses idmapped mounts for Kubernetes user namespaces, which reached GA in Kubernetes 1.36 (<code>hostUsers: false</code>).</li>
+  <li>I couldn't confirm a supported idmap option for plain Docker bind mounts. A 2025 mailing-list report shows users hitting errors when trying it.</li>
+</ul>
+<p>It isn't yet something a portable tool can rely on.</p>
+
+<h3>6. SELinux labels: a different "permission denied"</h3>
+<p>On SELinux-enforcing hosts (Fedora, RHEL, CentOS Stream), a bind mount fails with "permission denied" even when the uids are right, unless the content is labelled for containers.</p>
+<ul>
+  <li><code>:z</code> applies a shared label, for content several containers use.</li>
+  <li><code>:Z</code> applies a private label, for one container only.</li>
+  <li>Both relabel the files on the host, so they should only be used on a dedicated directory, never on something broad like a home directory.</li>
+</ul>
+<p>Podman's troubleshooting guide and Red Hat's rootless guide both name this as one of the most common failures.</p>
+
+<div class="callout warn">
+<strong>The <code>docker</code> group.</strong> Docker's own post-install docs warn that membership of the <code>docker</code> group grants root-level privileges: anyone in it can start a container that mounts <code>/</code>. On a typical rootful Linux install, "the agent runs in a container" is a weaker boundary than it sounds, whatever user the agent runs as. Rootless mode avoids the group entirely.
+</div>
+
+<h2>Comparison</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Approach</th><th>Files yours</th><th>Escape gives</th><th>Root in container</th><th>Who sets it up</th></tr></thead>
+<tbody>
+<tr><td>Rootless Podman or Docker</td><td class="yes">Yes (as container root)</td><td class="yes">Your user</td><td>Yes</td><td>Machine owner, once</td></tr>
+<tr><td>Rootless plus <code>keep-id</code></td><td class="yes">Yes (as your uid)</td><td class="yes">Your user</td><td>No, unless sudo</td><td>The tool, per container</td></tr>
+<tr><td>Docker <code>userns-remap</code></td><td class="no">No (a subordinate uid)</td><td class="yes">An unprivileged uid</td><td>Yes</td><td>Daemon operator</td></tr>
+<tr><td><code>--user uid:gid</code> on rootful Docker</td><td class="yes">Yes</td><td class="no">root (daemon)</td><td>No</td><td>The tool, per container</td></tr>
+<tr><td>uid matching plus sudo (dev containers)</td><td class="yes">Yes</td><td class="no">root on a rootful daemon</td><td>Via sudo</td><td>The tool or image</td></tr>
+<tr><td>Idmapped mounts</td><td class="yes">Yes</td><td>Depends on the namespace</td><td>Yes</td><td>Kernel, engine and tool</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>How Urithiru compares</h2>
+<ul>
+  <li><strong>Rootless engines, the common case:</strong> Urithiru runs commands as container root, which is you. That's exactly best practice, and nothing more is needed.</li>
+  <li><strong>Rootful Docker on Linux:</strong> host-user mode is approach 3, with the account fixes from approach 4 (a passwd entry and a home). It fixes ownership. As the warning says, it can't fix isolation, because the daemon is root. Steering people to rootless Docker or Podman is the right advice, and the warning already gives it.</li>
+  <li><strong>Forced host-user mode on Podman</strong> uses <code>keep-id</code>, the recommended rootless way to run as your own uid.</li>
+</ul>
+
+<h3>Where Urithiru departs from common practice</h3>
+<ol>
+  <li><strong>No sudo in host-user mode.</strong> Dev containers give the user passwordless sudo, so <code>apt-get install</code> still works. Urithiru doesn't, which is safer on a rootful daemon but less convenient for agents. One option is an opt-in <code>sudo</code> for host-user mode, off by default. Another is Phase 4's install path, where packages go into the spec and are built in rather than installed at runtime. The second fits the roadmap better.</li>
+  <li><strong>No SELinux labels</strong> <em>(fixed after this note: the project is mounted <code>:z</code> on enforcing hosts, mounts can opt into a label, and Syl mounts a private copy of <code>~/.ssh</code> rather than relabelling it)</em>. This was likely a real bug: on Fedora or RHEL with SELinux enforcing, the project bind mount and Syl's read-only <code>.syl</code> and <code>~/.ssh</code> mounts will probably fail with "permission denied". The fixes:
+    <ul>
+      <li>For the project, which is a dedicated directory, <code>:z</code> is reasonable. <code>:Z</code> is wrong, because several sessions share one container's mount.</li>
+      <li>For <code>~/.ssh</code>, relabelling is risky, because it changes the label your host's own sshd and ssh-agent rely on. Copying the keys into the container, or using an SSH agent socket, avoids it.</li>
+    </ul>
+    Not tested here. Fixing it needs an SELinux host, or a Fedora CI job.</li>
+  <li><strong>The uid is changed by writing <code>/etc/passwd</code>, not by renumbering a named user.</strong> That works because the base image has no user at uid 1000. An image that has one would get a second entry for a different uid, which is harmless, but approach 4's <code>usermod</code> is the more conventional way.</li>
+  <li><strong>Rootless resource limits.</strong> Urithiru always passes <code>--memory</code>. On an older rootless host without cgroup v2 delegation, that may be refused. This is inferred, not verified. If it's real, Urithiru should detect it and start without limits, with a notice.</li>
+</ol>
+
+<h2>Recommendations</h2>
+<ol>
+  <li><strong>Keep the current design.</strong> Root on rootless engines and the host user on rootful Docker matches best practice, and the warning points people to rootless.</li>
+  <li><strong>Add SELinux labels</strong> to the project mount (<code>:z</code>) when the host is enforcing, add a Fedora job to CI to prove it, and rethink how Syl gets <code>~/.ssh</code> in. This is the most likely real-world failure.</li>
+  <li><strong>Leave sudo out for now,</strong> and plan for runtime package installs to go through Phase 4's spec path rather than root in the container.</li>
+  <li><strong>Check rootless resource limits</strong> on an older distribution, and fall back gracefully if they're refused.</li>
+  <li><strong>Watch idmapped mounts.</strong> Once Docker and rootless Podman both support them for bind mounts, they could replace the uid juggling entirely.</li>
+</ol>
+
+<h2>Sources</h2>
+<ul>
+  <li><a href="https://docs.docker.com/engine/security/rootless/">Docker: rootless mode</a> and <a href="https://docs.docker.com/engine/security/rootless/uid-gid-mapping/">its uid/gid mapping</a></li>
+  <li><a href="https://docs.docker.com/engine/security/userns-remap/">Docker: isolate containers with a user namespace (userns-remap)</a></li>
+  <li><a href="https://forums.docker.com/t/bind-mount-permissions-unexpected-mounting-as-root-root/129328">Docker forums: bind mount appears as root:root under rootless Docker</a></li>
+  <li><a href="https://github.com/docker/docs/issues/23664">docker/docs#23664: the rootless mapping docs are misleading</a></li>
+  <li><a href="https://docs.docker.com/engine/installation/linux/linux-postinstall/">Docker: Linux post-install steps (the docker group grants root-level privileges)</a></li>
+  <li><a href="https://www.redhat.com/sysadmin/rootless-podman-user-namespace-modes">Red Hat: rootless Podman user namespace modes</a></li>
+  <li><a href="https://www.redhat.com/en/blog/user-namespaces-selinux-rootless-containers">Red Hat: user namespaces, SELinux and rootless containers</a></li>
+  <li><a href="https://manpages.debian.org/trixie/podman/podman-troubleshooting.7.en.html">podman-troubleshooting(7)</a></li>
+  <li><a href="https://sources.debian.org/src/podman/5.4.2%2Bds1-2/docs/source/markdown/options/mount.md">Podman: <code>--mount</code> options, including idmap</a></li>
+  <li><a href="https://containers.dev/implementors/json_reference/">Dev Containers: devcontainer.json reference (updateRemoteUserUID)</a></li>
+  <li><a href="https://code.visualstudio.com/remote/advancedcontainers/add-nonroot-user">VS Code: add a non-root user to a container</a></li>
+  <li><a href="https://hh.stenmans.org/blog/posts/2024/dev-containers-uids/">Hacker's Handbook: dev containers and uids</a></li>
+  <li><a href="https://github.com/microsoft/vscode-remote-release/issues/10030">vscode-remote-release#10030: updateRemoteUserUID has no effect</a></li>
+  <li><a href="https://docsearch.algolia.com/mcp/docs/repo/boxboat/fixuid">boxboat/fixuid</a></li>
+  <li><a href="https://raw.githubusercontent.com/tianon/gosu/master/README.md">tianon/gosu</a></li>
+  <li><a href="https://kubernetes.io/blog/2026/04/23/kubernetes-v1-36-userns-ga/">Kubernetes v1.36: user namespaces are GA</a></li>
+  <li><a href="https://spinics.net/lists/linux-ext4/msg99898.html">linux-ext4: idmapped mounts with Docker on Ubuntu 24.04</a></li>
+</ul>
+</main>
+</body>
+</html>
