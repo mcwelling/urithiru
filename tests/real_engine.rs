@@ -125,3 +125,54 @@ async fn the_host_user_mode_works() {
     t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
     assert_eq!(sh(&t.0, "id -u").await, owner.uid().to_string());
 }
+
+/// Phase 2's done condition: a Node, a Python and a Go project get their
+/// declared versions with no image rebuild, and a second project asking
+/// for the same Node version installs nothing.
+#[tokio::test]
+#[ignore]
+async fn declared_runtimes_are_installed_once_and_shared() {
+    let Some(engine) = engine() else { return };
+    let state = tempfile::tempdir().unwrap();
+    let start = |project: &std::path::Path, marker: &str, options: ContainerOptions| {
+        let c = Container::new(project, Profile::new("urithiru-test", state.path().join(marker)))
+            .with_engine(engine)
+            .with_options(options);
+        let msgs = std::sync::Mutex::new(Vec::<String>::new());
+        c.start_or_resume(false, &|m| {
+            eprintln!("{m}");
+            msgs.lock().unwrap().push(m.to_string());
+        })
+        .unwrap();
+        (Throwaway(c), msgs.into_inner().unwrap())
+    };
+
+    let a = tempfile::tempdir().unwrap();
+    std::fs::write(a.path().join(".nvmrc"), "20\n").unwrap();
+    std::fs::write(a.path().join(".python-version"), "3.12\n").unwrap();
+    std::fs::write(a.path().join("go.mod"), "module example.com/a\n\ngo 1.22\n").unwrap();
+    let (ta, _) = start(a.path(), "a", ContainerOptions::default());
+    let c = &ta.0;
+    assert!(sh(c, "node --version").await.starts_with("v20."));
+    assert!(sh(c, "python --version").await.starts_with("Python 3.12."));
+    assert!(sh(c, "go version").await.contains("go1.22."));
+    // The agent can't change the shared runtimes.
+    let w = c.exec("touch /opt/mise/x", Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+    assert!(!w.success(), "the runtimes volume is writable from an agent container");
+
+    let b = tempfile::tempdir().unwrap();
+    std::fs::write(b.path().join(".nvmrc"), "20\n").unwrap();
+    let (tb, msgs) = start(b.path(), "b", ContainerOptions::default());
+    assert!(!msgs.iter().any(|m| m.contains("Installing")), "the second project installed again: {msgs:?}");
+    assert!(sh(&tb.0, "node --version").await.starts_with("v20."));
+
+    // With the network off, what's installed still works.
+    tb.0.remove(false);
+    let (tb, _) = start(b.path(), "b", ContainerOptions { network: Some("none".into()), ..Default::default() });
+    assert!(sh(&tb.0, "node --version").await.starts_with("v20."));
+
+    // Pruning keeps what the projects use.
+    let gone = tb.0.prune_runtimes(true).unwrap();
+    assert!(!gone.iter().any(|d| d.contains("/node/20.") || d.contains("/go/1.22.") || d.contains("/python/3.12.")), "{gone:?}");
+    drop(ta);
+}

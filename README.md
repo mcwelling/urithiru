@@ -60,6 +60,17 @@ Each hash covers the image's inputs and the architecture, so the same inputs giv
 
 CI builds both images on amd64 and arm64 with Docker and with Podman, and checks that the two engines produce the same tags and the same package versions.
 
+## Runtimes
+
+Languages a project declares are installed with [mise](https://mise.jdx.dev) into one volume, `urithiru-mise`, shared by every project. Agent containers mount it read-only at `/opt/mise`, with mise's shims on `PATH`, so a second project asking for Node 20 reuses the first one's.
+
+- **What counts as declared:** what mise reads in the project, such as `mise.toml`, `.tool-versions`, `.nvmrc`, `.node-version` and `.python-version`, plus `go.mod`. mise doesn't read `go.mod` itself, so Urithiru reads its `go` and `toolchain` lines. Rust is left to rustup, which reads `rust-toolchain.toml` itself.
+- **Who reads the project:** mise does, offline, in the project's own container, which runs the project's code anyway. That container trusts the project's `mise.toml`.
+- **Who installs:** a short-lived installer container, given only specs such as `node@20`. It never mounts the project, so a hostile `mise.toml` can't touch other projects' runtimes. It installs only mise's core tools and tools from the aqua registry, which checks checksums. Anything else (npm, cargo, asdf plugins) is reported and skipped.
+- **When:** on each start, if something declared is missing. With `network = "none"`, missing runtimes are reported instead.
+- **Pruning:** the installer records which install directories each project uses. `Container::prune_runtimes` removes those no project has used in 90 days.
+- **Turning it off:** set `Profile.runtimes` to `false`. It's also off when the profile names its own base image, since that image may not have mise.
+
 ## How commands run
 
 - Each command gets `URITHIRU_EXEC=<tag>` in its environment. On a timeout or cancel, every process in the container with that tag is killed, including ones that left the command's process group (`setsid`, test harnesses, background servers). Each command also runs under `timeout -s KILL` in the container as a backstop.

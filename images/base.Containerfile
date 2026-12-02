@@ -51,5 +51,17 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/mise; \
     mise --version
 
+# Runtimes (node, python, go...) live in a volume shared by every project,
+# mounted read-only at /opt/mise in agent containers and written only by
+# Urithiru's installer container. In agent containers mise works offline
+# against what is installed, never installs (the volume is read-only), and
+# trusts the project's own config, since the project's code runs there anyway.
+ENV MISE_DATA_DIR=/opt/mise \
+    MISE_OFFLINE=1 \
+    MISE_AUTO_INSTALL=0 \
+    MISE_TRUSTED_CONFIG_PATHS=/workspace \
+    MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node,python,go,ruby,java,deno,bun,erlang,elixir \
+    PATH=/opt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 WORKDIR /workspace
 CMD ["/bin/bash"]
