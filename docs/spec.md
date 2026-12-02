@@ -1,6 +1,8 @@
 # Spec: Urithiru container lifecycle and exec
 
-Status: **Revision 2. Sections 1 and 2 signed off by the owner on 2026-12-01.** Changes to sections 1 or 2 need a new sign-off, recorded here. The rest of the work follows from this file. "Correct" means "matches this spec". The human owns sections 1 (properties) and 2 (assumptions); the agent drafts them and owns everything downstream. Code is not changed until sections 1 and 2 are signed off.
+Status: **Revision 3. Sections 1 and 2 signed off by the owner on 2026-12-01; P12's wording broadened and re-signed on 2026-12-02.** Changes to sections 1 or 2 need a new sign-off, recorded here.
+
+Revision 3 (2026-12-02): P12 covered clients that "differ in options, or in engine". Since Phase 1 the container label covers its whole definition, so clients differing in image, mounts, environment or user clash the same way; P12 now says so. The rest of the work follows from this file. "Correct" means "matches this spec". The human owns sections 1 (properties) and 2 (assumptions); the agent drafts them and owns everything downstream. Code is not changed until sections 1 and 2 are signed off.
 
 Revision 2 changes, after review:
 - **New properties:** P11 (no cross-project removal), P12 (no mutual recreation), P13 (finished commands keep their processes).
@@ -84,9 +86,9 @@ No operation by a client of project A removes, replaces or stops a container of 
 *Expected to fail on the current code under Podman.* `remove(true)` runs `rmi -f` on the baked image, which every project of a caller shares, and Podman's `rmi -f` first removes every container using that image. Docker's `rmi -f` only untags the image. R confirms the behaviour of both engines.
 
 #### P12. No mutual recreation (V, I, S)
-Clients of a project that differ in options, or in engine, never take turns recreating the project's container.
+Clients of a project that differ in anything the container is created with (its options, user, image, mounts or environment), or in engine, never take turns recreating the project's container.
 
-Options: a client whose options differ from those of an open session uses the existing container, and reports the difference to its caller.
+Definition: a client whose container definition differs from that of an open session uses the existing container, and reports the difference to its caller.
 
 Engines: the marker records the engine along with the id. A client on another engine fails with an error naming the engine that holds the project. It takes over only if no session of the project is open.
 
