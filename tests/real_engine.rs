@@ -1,0 +1,84 @@
+//! Builds and runs Urithiru's images on a real engine. Opt in, since it
+//! downloads and builds images and starts a container:
+//!
+//! ```sh
+//! URITHIRU_REAL_ENGINE=podman cargo test --test real_engine -- --ignored --nocapture
+//! ```
+//!
+//! `URITHIRU_REAL_ENGINE` names the engine (`podman` or `docker`). The
+//! container is throwaway (its own project directory) and removed at the end;
+//! the images are kept, so a second run reuses them. With
+//! `URITHIRU_OUT=<dir>`, the image tag and the base's package list are written
+//! there, so CI can compare builds across engines and machines.
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+use urithiru::{image_plan, Container, ContainerOptions, Engine, Profile};
+
+fn engine() -> Option<Engine> {
+    let e = std::env::var("URITHIRU_REAL_ENGINE").ok().as_deref().and_then(Engine::parse);
+    if e.is_none() {
+        eprintln!("skipped: set URITHIRU_REAL_ENGINE=podman or docker");
+    }
+    e
+}
+
+struct Throwaway(Container);
+
+impl Drop for Throwaway {
+    fn drop(&mut self) {
+        self.0.remove(false);
+    }
+}
+
+async fn sh(c: &Container, cmd: &str) -> String {
+    let out = c.exec(cmd, Duration::from_secs(60), &CancellationToken::new()).await.unwrap();
+    assert!(out.success(), "{cmd}: {}", out.error_text());
+    out.stdout.trim().to_string()
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_base_builds_runs_and_works_offline() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mut profile = Profile::new("urithiru-test", state.path().join("marker"));
+    profile.setup = Some("printf 'layer\\n' > /etc/urithiru-test-layer".into());
+    let c = Container::new(project.path(), profile).with_engine(engine);
+    let arch = c.arch();
+    eprintln!("engine {engine}, arch {arch}");
+
+    let t = Throwaway(c.clone());
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    let c = &t.0;
+    assert_eq!(sh(c, "dpkg --print-architecture").await, arch);
+    assert_eq!(sh(c, "cat /etc/urithiru-test-layer").await, "layer");
+    assert!(sh(c, "mise --version").await.contains("2026.11.9"));
+    for tool in ["gcc", "make", "pkg-config", "git", "curl", "python3", "ssh", "ps", "xz", "unzip"] {
+        sh(c, &format!("command -v {tool}")).await;
+    }
+    // What the lifecycle and cleanup rely on (spec A11).
+    sh(c, "mountpoint -q /workspace && command -v timeout setsid && test -r /proc/self/environ").await;
+    // Every package came from the snapshot.
+    let sources = sh(c, "cat /etc/apt/sources.list.d/*.sources").await;
+    assert!(sources.contains("snapshot.debian.org"), "{sources}");
+    assert!(!sources.contains("deb.debian.org"), "{sources}");
+
+    if let Ok(out) = std::env::var("URITHIRU_OUT") {
+        let base = image_plan(&Profile::new("x", "/m"), &arch).0;
+        let pkgs = sh(c, "dpkg-query -W -f '${Package} ${Version} ${Architecture}\\n' | sort").await;
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(format!("{out}/tags.txt"), format!("{base}\n{}\n", c.image())).unwrap();
+        std::fs::write(format!("{out}/packages.txt"), pkgs + "\n").unwrap();
+    }
+
+    // Once the image exists, a container with no network starts from it.
+    c.remove(false);
+    let offline = c.clone().with_options(ContainerOptions { network: Some("none".into()), ..Default::default() });
+    let t2 = Throwaway(offline);
+    t2.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    assert_eq!(sh(&t2.0, "cat /etc/urithiru-test-layer").await, "layer");
+    let net = t2.0.exec("curl -fsS -m 5 https://deb.debian.org", Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+    assert!(!net.success(), "the offline container reached the network");
+}
