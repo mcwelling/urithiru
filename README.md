@@ -72,7 +72,19 @@ Urithiru drives Podman or Docker through their command lines. Docker covers OrbS
 
 Rootless Podman is the best sandbox: root in the container is your own user on the host. Rootless Docker is the same. Docker Desktop and OrbStack run containers in a VM, which is also fine.
 
-Rootful Docker on Linux is not. Files the agent writes in the project end up owned by root, and escaping the container gives root on the host. Urithiru says so when it starts a container there. Running as your own uid instead is planned; see the roadmap.
+Rootful Docker on Linux is different: root in the container is root on the host. So there, by default, commands run as the project directory's owner (its uid and gid) instead, and files the agent writes stay yours. Escaping the container still gives root on the host, and Urithiru says so when it starts a container there.
+
+`ContainerOptions::run_as` picks the user:
+
+| `RunAs` | Commands run as |
+|---|---|
+| `Auto` (default) | The project's owner on rootful Docker on Linux, root elsewhere. |
+| `Root` | root. |
+| `HostUser` | The project's owner. On Podman this uses `--userns=keep-id`. |
+
+As the host user, commands get `HOME=/home/urithiru` and a passwd entry for their uid. They can't use root, so system packages belong in the profile's `setup`, and tools a profile installs should live outside `/root`.
+
+A container is recreated when anything it was created with changes: its image, mounts, environment, user, or limits.
 
 ## Requirements
 
