@@ -242,4 +242,28 @@ def mount_check (exit_code : Std.I32) : Result MountCheck := do
     then ok MountCheck.Unmounted
     else ok MountCheck.ExecFailed
 
+/-- [urithiru_core::oom_kills_during]:
+    Source: 'crates/urithiru-core/src/lib.rs', lines 165:0-183:1
+    Visibility: public -/
+def oom_kills_during
+  (start : Option Std.U64) («end» : Option Std.U64)
+  (baseline : Option Std.U64) :
+  Result Std.U64
+  := do
+  match start with
+  | none => ok 0#u64
+  | some s =>
+    match «end» with
+    | none => ok 0#u64
+    | some e =>
+      match baseline with
+      | none => ok 0#u64
+      | some b =>
+        let «from» ← if s > b
+                         then ok s
+                         else ok b
+        if e > «from»
+        then e - «from»
+        else ok 0#u64
+
 end Core

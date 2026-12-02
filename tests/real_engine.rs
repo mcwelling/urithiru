@@ -557,3 +557,45 @@ async fn a_cancelled_command_leaves_nothing_running() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(running(3002).await, "0", "a command cancelled as it started is running");
 }
+
+/// P10: an out-of-memory kill is reported to the command that was running
+/// when it happened, and to one running alongside it, but not to a command
+/// that started afterwards (the old shared counter gave it to whichever
+/// command asked first).
+#[tokio::test]
+#[ignore]
+async fn an_oom_kill_goes_only_to_commands_that_were_running() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let c = Container::new(project.path(), Profile::new("urithiru-test", state.path().join("marker")))
+        .with_engine(engine)
+        .with_options(ContainerOptions { memory: "256m".into(), ..Default::default() });
+    let t = Throwaway(c.clone());
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    let c = &t.0;
+    let probe = c.exec("grep oom_kill /sys/fs/cgroup/memory.events", Duration::from_secs(30), &CancellationToken::new()).await.unwrap();
+    if !probe.success() {
+        eprintln!("skipped: this engine's container can't read its OOM count: {}", probe.error_text());
+        return;
+    }
+    let none = CancellationToken::new();
+    let run = |cmd: &'static str| c.exec(cmd, Duration::from_secs(60), &none);
+
+    // `alongside` runs throughout; `hog` is killed while it runs.
+    let alongside = run("sleep 4; exit 1");
+    let hog = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run("python3 -c 'x = bytearray(1 << 30); print(len(x))'").await
+    };
+    let (alongside, hog) = tokio::join!(alongside, hog);
+    let (alongside, hog) = (alongside.unwrap(), hog.unwrap());
+    assert!(!hog.success(), "{}", hog.error_text());
+    assert!(hog.oom_kills >= 1, "the killed command reports it: {hog:?}");
+    assert!(alongside.oom_kills >= 1, "a command running alongside may report it: {alongside:?}");
+    assert!(!hog.stderr.contains("URITHIRU_OOM:"), "the wrapper's line is taken off: {:?}", hog.stderr);
+
+    // Started after the kill: it isn't reported.
+    let after = run("exit 1").await.unwrap();
+    assert_eq!(after.oom_kills, 0, "{after:?}");
+}

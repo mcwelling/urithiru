@@ -386,11 +386,9 @@ impl crate::Container {
             return Ok(json!({"command": command, "status": "not_running", "findings": [],
                 "note": format!("the container {} isn't running; start it first", self.name())}));
         }
-        // Kills from before the command aren't its.
-        let _ = self.new_oom_kills().await;
         match self.exec(command, timeout, cancel).await {
             Ok(out) => {
-                let oom = self.new_oom_kills().await;
+                let oom = out.oom_kills;
                 let both = format!("{}\n{}", out.stdout, out.stderr);
                 let (status, findings) = verdict(out.code, &both, oom);
                 Ok(report(command, out.code, status, &findings, &out.stdout, &out.stderr))

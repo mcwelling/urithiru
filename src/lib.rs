@@ -516,6 +516,10 @@ pub struct ExecOutput {
     pub stderr: String,
     /// Exit code, or None if the process was killed by a signal.
     pub code: Option<i32>,
+    /// Processes the memory limit killed while this command ran (P10): 0
+    /// when that can't be told. Commands running at once may all count the
+    /// same kill.
+    pub oom_kills: u64,
 }
 
 impl ExecOutput {
@@ -537,6 +541,7 @@ impl ExecOutput {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             code: out.status.code(),
+            oom_kills: 0,
         }
     }
 }
@@ -598,8 +603,8 @@ pub struct Container {
     /// The `(uid, gid)` commands run as, or `None` for root. Worked out on
     /// first use.
     host_user: std::sync::Arc<std::sync::OnceLock<Option<(u32, u32)>>>,
-    /// Out-of-memory kills counted so far (`u64::MAX` before the first
-    /// count), to tell when a command lost processes to the memory limit.
+    /// Out-of-memory kills counted just after this client's latest start
+    /// (`u64::MAX` if unknown): kills up to then are no command's (P10).
     oom_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Why the project's `urithiru.toml` couldn't be used, if it couldn't.
     spec_error: Option<String>,
@@ -621,22 +626,56 @@ fn new_exec_tag() -> String {
     format!("{}-{n}-{nanos}", std::process::id())
 }
 
-/// The argv prefix that runs [`tombstone_check`] before the command.
-fn tombstone_checked() -> [String; 4] {
-    ["/bin/sh".into(), "-c".into(), tombstone_check(), "urithiru-exec".into()]
+/// The argv prefix that runs [`exec_wrapper`] around the command.
+fn wrapped_exec() -> [String; 4] {
+    ["/bin/sh".into(), "-c".into(), exec_wrapper(), "urithiru-exec".into()]
 }
 
 /// Where a cancelled exec's tombstone goes in the container, by tag.
 const TOMBSTONE_PREFIX: &str = "/tmp/.urithiru-cancelled.";
 
-/// The first thing every tagged exec runs: it gives up if its exec was
-/// already cancelled, and otherwise becomes the command. This covers an
+/// What the wrapper writes last on stderr: `URITHIRU_OOM:<tag> <start> <end>`.
+const OOM_LINE: &str = "URITHIRU_OOM:";
+
+/// Runs every tagged exec's command.
+///
+/// First it gives up if its exec was already cancelled. This covers an
 /// engine that starts the command only after the cleanup has run (P7):
 /// either the check comes after the tombstone and the command never runs,
 /// or the check came first, so the process already existed when the
 /// cleanup scanned and was killed.
-fn tombstone_check() -> String {
-    format!("test -e \"{TOMBSTONE_PREFIX}${EXEC_TAG}\" && exit 137; exec \"$@\"")
+///
+/// Then it reads the container's out-of-memory kill count just before and
+/// just after the command, while its own process is alive, and writes both
+/// on a last line of stderr (P10). [`take_oom_line`] removes that line.
+fn exec_wrapper() -> String {
+    format!(
+        "test -e \"{TOMBSTONE_PREFIX}${EXEC_TAG}\" && exit 137; \
+         oom() {{ for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control; do \
+           if [ -r \"$f\" ]; then \
+             while read -r k v; do if [ \"$k\" = oom_kill ]; then printf %s \"$v\"; return; fi; done < \"$f\"; \
+             return; \
+           fi; \
+         done; }}; \
+         a=$(oom); \"$@\"; rc=$?; b=$(oom); \
+         printf '\\n{OOM_LINE}%s %s %s\\n' \"${EXEC_TAG}\" \"$a\" \"$b\" >&2; \
+         exit $rc"
+    )
+}
+
+/// Removes the wrapper's line from `stderr`, with the newline before and
+/// after it, and returns the counts it gives (each `None` if it couldn't be
+/// read, or there's no line).
+fn take_oom_line(stderr: &mut String, tag: &str) -> (Option<u64>, Option<u64>) {
+    let marker = format!("\n{OOM_LINE}{tag} ");
+    let Some(at) = stderr.rfind(&marker) else { return (None, None) };
+    let rest = &stderr[at + marker.len()..];
+    let line = rest.find('\n').unwrap_or(rest.len());
+    let (start, end) = rest[..line].split_once(' ').unwrap_or(("", ""));
+    let counts = (start.parse().ok(), end.parse().ok());
+    let through = at + marker.len() + (line + 1).min(rest.len());
+    stderr.replace_range(at..through, "");
+    counts
 }
 
 /// Kills every process whose environment has `URITHIRU_EXEC=<tag>`: all a command
@@ -645,7 +684,7 @@ fn tombstone_check() -> String {
 /// the podman client both miss.
 ///
 /// It first leaves a tombstone, so a command the engine hasn't started yet
-/// never runs (see [`tombstone_check`]). Then it scans `/proc` until a pass
+/// never runs (see [`exec_wrapper`]). Then it scans `/proc` until a pass
 /// finds nothing: a process forked during a pass, after the list of pids was
 /// read, is found by the next one. A process the kernel can't kill at once
 /// (stuck in the kernel) would keep every pass busy, so passes stop at 1,000;
@@ -1927,7 +1966,7 @@ impl Container {
             // Killing the host-side podman client doesn't stop the process
             // in the container: on timeout or cancel the tagged processes
             // are killed, and `timeout` bounds them in case that fails.
-            .args(tombstone_checked())
+            .args(wrapped_exec())
             .args(["timeout", "-s", "KILL", &in_container_limit(timeout)])
             .args(["/bin/bash", "-c", cmd])
             .stdout(Stdio::piped())
@@ -1952,7 +1991,11 @@ impl Container {
                 let status = child.wait().await;
                 (stdout, stderr, status)
             }) => match result {
-                Ok((stdout, stderr, Ok(status))) => Ok(ExecOutput { stdout, stderr, code: status.code() }),
+                Ok((stdout, mut stderr, Ok(status))) => {
+                    let (start, end) = take_oom_line(&mut stderr, &tag);
+                    let oom_kills = urithiru_core::oom_kills_during(start, end, self.oom_baseline());
+                    Ok(ExecOutput { stdout, stderr, code: status.code(), oom_kills })
+                }
                 Ok((_, _, Err(e))) => Err(ExecError::Wait(e)),
                 Err(_) => {
                     let _ = child.kill().await;
@@ -2001,7 +2044,7 @@ impl Container {
         }
         let mut child = cmd
             .args(["--workdir", &self.workdir, &self.name])
-            .args(tombstone_checked())
+            .args(wrapped_exec())
             .args(["timeout", "-s", "KILL", &in_container_limit(timeout)])
             .args(argv)
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -2038,7 +2081,10 @@ impl Container {
         };
         let result = tokio::select! {
             result = tokio::time::timeout(timeout, work) => match result {
-                Ok((stdout, stderr, Ok(status))) => Ok(RawOutput { stdout, stderr, code: status.code() }),
+                Ok((stdout, mut stderr, Ok(status))) => {
+                    take_oom_line(&mut stderr, &tag);
+                    Ok(RawOutput { stdout, stderr, code: status.code() })
+                }
                 Ok((_, _, Err(e))) => Err(ExecError::Wait(e)),
                 Err(_) => Err(ExecError::TimedOut(timeout)),
             },
@@ -2082,23 +2128,10 @@ impl Container {
         parse_oom_kills(&String::from_utf8_lossy(&out.stdout))
     }
 
-    /// Processes the memory limit killed since the last time this was asked
-    /// (or the container started). 0 when that can't be told.
-    pub async fn new_oom_kills(&self) -> u64 {
-        let run = self.async_cmd()
-            .args(["exec", &self.name, "/bin/sh", "-c", OOM_EVENTS_CMD])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), run).await else {
-            return 0;
-        };
-        let Some(now) = parse_oom_kills(&String::from_utf8_lossy(&out.stdout)) else {
-            return 0;
-        };
-        let before = self.oom_seen.swap(now, std::sync::atomic::Ordering::Relaxed);
-        if before == u64::MAX { 0 } else { now.saturating_sub(before) }
+    /// The kill count read after this client's latest start, if it could be.
+    fn oom_baseline(&self) -> Option<u64> {
+        let seen = self.oom_seen.load(std::sync::atomic::Ordering::Relaxed);
+        (seen != u64::MAX).then_some(seen)
     }
 
     // -----------------------------------------------------------------------
@@ -2398,7 +2431,7 @@ exit 0
 
     /// Runs `argv` behind the tombstone check, as an exec tagged `tag` would.
     fn run_checked(tag: &str, argv: &[&str]) -> std::process::Output {
-        let [sh, c, script, name] = tombstone_checked();
+        let [sh, c, script, name] = wrapped_exec();
         std::process::Command::new(sh).args([c, script, name]).args(argv).env(EXEC_TAG, tag).output().unwrap()
     }
 
@@ -2417,13 +2450,39 @@ exit 0
         assert!(!ran.exists(), "the command ran after its cleanup");
     }
 
-    /// Without a tombstone the check is invisible: arguments, output and
-    /// exit code pass through.
+    /// Without a tombstone the wrapper is invisible once its stderr line is
+    /// taken off: arguments, output and exit code pass through.
     #[test]
-    fn the_tombstone_check_passes_the_command_through() {
-        let out = run_checked(&new_exec_tag(), &["sh", "-c", "printf '%s|' \"$@\"; exit 3", "sh", "a b", "$HOME"]);
+    fn the_wrapper_passes_the_command_through() {
+        let tag = new_exec_tag();
+        let out = run_checked(&tag, &["sh", "-c", "printf '%s|' \"$@\"; echo err >&2; exit 3", "sh", "a b", "$HOME"]);
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|$HOME|");
+        let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains(&format!("{OOM_LINE}{tag} ")), "{stderr}");
+        let (start, end) = take_oom_line(&mut stderr, &tag);
+        assert_eq!(stderr, "err\n");
+        // Where the cgroup's count is readable (Linux), both reads see it.
+        assert_eq!(start.is_some(), end.is_some(), "{start:?} {end:?}");
+    }
+
+    #[test]
+    fn the_oom_line_is_read_and_taken_off() {
+        let take = |s: &str| {
+            let mut s = s.to_string();
+            let counts = take_oom_line(&mut s, "1-2-3");
+            (s, counts)
+        };
+        assert_eq!(take("err\n\nURITHIRU_OOM:1-2-3 4 6\n"), ("err\n".into(), (Some(4), Some(6))));
+        assert_eq!(take("err\nURITHIRU_OOM:1-2-3 4 6\n"), ("err".into(), (Some(4), Some(6))));
+        assert_eq!(take("\nURITHIRU_OOM:1-2-3 4 6\n"), ("".into(), (Some(4), Some(6))));
+        assert_eq!(take("\nURITHIRU_OOM:1-2-3  \n"), ("".into(), (None, None)), "counts that couldn't be read");
+        // Output a backgrounded process wrote after the line stays.
+        assert_eq!(take("\nURITHIRU_OOM:1-2-3 4 6\nlate\n"), ("late\n".into(), (Some(4), Some(6))));
+        assert_eq!(take("\nURITHIRU_OOM:1-2-3 4 6"), ("".into(), (Some(4), Some(6))));
+        // Another exec's line, or none, is left alone.
+        assert_eq!(take("\nURITHIRU_OOM:9-9-9 4 6\n"), ("\nURITHIRU_OOM:9-9-9 4 6\n".into(), (None, None)));
+        assert_eq!(take("plain\n"), ("plain\n".into(), (None, None)));
     }
 
     /// P7: processes a command forks while `script` scans are killed too.
@@ -2526,7 +2585,7 @@ exit 0
 
     #[test]
     fn exec_error_text_skips_empty_streams() {
-        let out = ExecOutput { stdout: "  ".into(), stderr: "boom\n".into(), code: Some(2) };
+        let out = ExecOutput { stdout: "  ".into(), stderr: "boom\n".into(), code: Some(2), oom_kills: 0 };
         assert_eq!(out.error_text(), "Error (Exit 2): boom");
     }
 

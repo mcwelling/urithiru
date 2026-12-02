@@ -155,6 +155,33 @@ pub fn mount_check(exit_code: i32) -> MountCheck {
     }
 }
 
+/// The out-of-memory kills to report for one command (P10), from the
+/// container's kill count read just before the command ran (`start`), just
+/// after it ended (`end`), and after the client's latest start (`baseline`).
+/// Only kills counted while the command ran, and after that start, are its
+/// own; several commands running at once may all report the same kill. Any
+/// count that couldn't be read makes it 0, and a count that went down (the
+/// container restarted) gives 0, not an underflow.
+pub fn oom_kills_during(start: Option<u64>, end: Option<u64>, baseline: Option<u64>) -> u64 {
+    match start {
+        None => 0,
+        Some(s) => match end {
+            None => 0,
+            Some(e) => match baseline {
+                None => 0,
+                Some(b) => {
+                    let from = if s > b { s } else { b };
+                    // Not `saturating_sub`: the proof shows this
+                    // subtraction never underflows, and Aeneas's
+                    // `saturating_sub` can't be unfolded in proofs.
+                    #[allow(clippy::implicit_saturating_sub)]
+                    if e > from { e - from } else { 0 }
+                }
+            },
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +237,18 @@ mod tests {
     fn leaving_removes_only_an_unused_container() {
         assert!(leave_removes(false));
         assert!(!leave_removes(true));
+    }
+
+    #[test]
+    fn a_command_reports_only_kills_while_it_ran_and_since_the_start() {
+        assert_eq!(oom_kills_during(Some(3), Some(5), Some(0)), 2);
+        assert_eq!(oom_kills_during(Some(3), Some(5), Some(4)), 1, "a kill before the start isn't reported");
+        assert_eq!(oom_kills_during(Some(3), Some(3), Some(0)), 0);
+        assert_eq!(oom_kills_during(Some(5), Some(1), Some(0)), 0, "a restart resets the count");
+        assert_eq!(oom_kills_during(None, Some(5), Some(0)), 0);
+        assert_eq!(oom_kills_during(Some(0), None, Some(0)), 0);
+        assert_eq!(oom_kills_during(Some(0), Some(5), None), 0);
+        assert_eq!(oom_kills_during(Some(0), Some(u64::MAX), Some(0)), u64::MAX);
     }
 
     #[test]
