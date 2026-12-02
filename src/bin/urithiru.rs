@@ -30,6 +30,10 @@ Commands:
                          Install a tool or Debian package now; prints the
                          spec change (diff) that would keep it
   env prune [--dry-run]  Remove runtimes no project has used in 90 days
+  env bake [--save FILE] [--push REF]
+                         Build the project's image with its runtimes inside
+                         (starting the container if needed), and save it to
+                         a tarball or push it. Run it with --image.
   mcp                    Serve env_show and env_add over MCP (stdio)
 
 Options:
@@ -41,6 +45,8 @@ Options:
   --network none         No network
   --run-as auto|root|host
   --trust-devcontainer   Run the project's devcontainer.json scripts
+  --image REF            Run this image as it is (a baked one): no build, no
+                         runtimes volume
   --json                 Machine-readable output
 ";
 
@@ -51,6 +57,7 @@ struct Args {
     engine: Option<Engine>,
     options: ContainerOptions,
     trust_devcontainer: bool,
+    image: Option<String>,
     json: bool,
     command: Vec<String>,
 }
@@ -62,6 +69,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         engine: None,
         options: ContainerOptions::default(),
         trust_devcontainer: false,
+        image: None,
         json: false,
         command: Vec::new(),
     };
@@ -83,6 +91,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 a.options.run_as = RunAs::parse(&v).ok_or(format!("unknown --run-as {v}"))?;
             }
             "--trust-devcontainer" => a.trust_devcontainer = true,
+            "--image" => a.image = Some(value("--image")?),
             "--json" => a.json = true,
             "-h" | "--help" => return Err(String::new()),
             _ if a.command.is_empty() && arg.starts_with('-') => return Err(format!("unknown option {arg}")),
@@ -118,6 +127,7 @@ fn container(a: &Args) -> Result<Container, String> {
         Err(e) => eprintln!("[urithiru] {e}; using Urithiru's own base"),
     }
     profile.devcontainer_trusted = a.trust_devcontainer;
+    profile.image_override = a.image.clone();
     let c = Container::new(&project, profile).with_options(a.options.clone());
     Ok(match a.engine {
         Some(e) => c.with_engine(e),
@@ -179,6 +189,34 @@ fn run(a: Args) -> Result<ExitCode, String> {
                 added.diff
             );
             emit(a.json, &added.to_json(), &human);
+        }
+        ["env", "bake", rest @ ..] => {
+            let (mut save, mut push) = (None, None);
+            let mut it = rest.iter();
+            while let Some(arg) = it.next() {
+                match *arg {
+                    "--save" => save = Some(it.next().ok_or("--save needs a file")?.to_string()),
+                    "--push" => push = Some(it.next().ok_or("--push needs a reference")?.to_string()),
+                    other => return Err(format!("unexpected: {other}")),
+                }
+            }
+            if a.image.is_some() {
+                return Err("env bake builds from the project, not from --image".into());
+            }
+            if !c.alive() {
+                c.start_or_resume(false, &progress).map_err(err)?;
+            }
+            let tag = c.bake(&progress).map_err(err)?;
+            if let Some(file) = &save {
+                progress(&format!("Saving {tag} to {file}..."));
+                c.save_image(&tag, std::path::Path::new(file)).map_err(err)?;
+            }
+            if let Some(reference) = &push {
+                progress(&format!("Pushing {tag} as {reference}..."));
+                c.push_image(&tag, reference).map_err(err)?;
+            }
+            let human = format!("{tag}\nRun it with: urithiru --image {tag} start");
+            emit(a.json, &json!({"image": tag, "saved": save, "pushed": push}), &human);
         }
         ["env", "prune", rest @ ..] => {
             let dry = rest.contains(&"--dry-run");

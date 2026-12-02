@@ -159,12 +159,12 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 5 · checking done, baking next</div>
+<div class="label">Phase 5 · done when this lands</div>
 <h3>Baking, export and checking an environment</h3>
 <p>Built in two PRs, the check first:</p>
 <ul>
   <li><strong>The check:</strong> <code>urithiru env check</code> and the MCP <code>env_check</code> tool read real compiler, linker, shell, pkg-config and mise messages. They report a verdict, findings and a suggested <code>env_add</code> for each, but never install anything.</li>
-  <li><strong>Baking</strong> comes second. It builds and exports only: <code>--save</code> or <code>--push</code>, and <code>urithiru start --image</code> to run it. A baked image is never used automatically.</li>
+  <li><strong>Baking</strong> came second. <code>urithiru env bake</code> builds the project's image with its declared runtimes inside, with the same allow-list and the <code>go.mod</code> version switched on, and can <code>--save</code> or <code>--push</code> it. <code>urithiru --image TAG start</code> runs it as it is, without the network or the runtimes volume. A baked image is never used automatically. Checked by baking a Node and Go project, saving it, deleting the image, loading it back and running it offline on another project.</li>
 </ul>
 <ul>
   <li><strong>Baking:</strong> build runtimes into the image, then save it to a tarball or push it to a registry. This is for CI, teammates and working offline.</li>

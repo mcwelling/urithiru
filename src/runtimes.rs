@@ -80,7 +80,7 @@ pub fn system_config_script(go: Option<&str>) -> String {
         Some(v) => format!(" printf 'go = \"{v}\"\\n';"),
         None => String::new(),
     };
-    format!("mkdir -p /etc/mise && {{ printf '[tools]\\n';{go} cat {ADDED} 2>/dev/null; }} > /etc/mise/config.toml")
+    format!("mkdir -p /etc/mise && {{ printf '[tools]\\n';{go} cat {ADDED} 2>/dev/null || true; }} > /etc/mise/config.toml")
 }
 
 /// Tools `env add` switched on in a container, one `"tool" = "version"`
@@ -317,7 +317,7 @@ mod tests {
     fn go_mod_goes_into_the_system_config() {
         assert_eq!(
             system_config_script(Some("1.22")),
-            r#"mkdir -p /etc/mise && { printf '[tools]\n'; printf 'go = "1.22"\n'; cat /etc/mise/urithiru-added 2>/dev/null; } > /etc/mise/config.toml"#
+            r#"mkdir -p /etc/mise && { printf '[tools]\n'; printf 'go = "1.22"\n'; cat /etc/mise/urithiru-added 2>/dev/null || true; } > /etc/mise/config.toml"#
         );
         assert!(!system_config_script(None).contains("go ="));
         assert!(!system_config_script(Some("1.2'; rm -rf /")).contains("rm -rf"));
@@ -325,5 +325,18 @@ mod tests {
         assert!(is_tool_name("protoc") && is_tool_name("aqua:bufbuild/buf"));
         assert!(!is_tool_name("x; rm") && !is_tool_name("-oops") && !is_tool_name(""));
         assert!(is_tool_version("29.3") && !is_tool_version("1\"]"));
+    }
+
+    /// With nothing added yet, the script still succeeds: an image build
+    /// (baking) stops on a failed step.
+    #[test]
+    fn the_system_config_script_succeeds_without_added_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = system_config_script(Some("1.22"))
+            .replace("/etc/mise", &dir.path().join("etc-mise").display().to_string());
+        let st = std::process::Command::new("/bin/sh").args(["-c", &script]).status().unwrap();
+        assert!(st.success());
+        let written = std::fs::read_to_string(dir.path().join("etc-mise/config.toml")).unwrap();
+        assert_eq!(written, "[tools]\ngo = \"1.22\"\n");
     }
 }

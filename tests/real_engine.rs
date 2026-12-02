@@ -408,3 +408,57 @@ async fn env_check_tells_the_environment_from_the_code() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("urithiru env add libpq-dev --kind package (high)"));
     assert_eq!(cli(&["env", "check", "--", "sh", "-c", "exit 1"]).status.code(), Some(1));
 }
+
+/// Phase 5's bake: a project's image with its runtimes inside, saved to a
+/// tarball, loaded back, and run with no network and no runtimes volume.
+#[tokio::test]
+#[ignore]
+async fn a_baked_image_runs_offline_without_the_volume() {
+    let Some(engine) = engine() else { return };
+    let state = tempfile::tempdir().unwrap();
+    let files = |dir: &std::path::Path| {
+        std::fs::write(dir.join(".nvmrc"), "20\n").unwrap();
+        std::fs::write(dir.join("go.mod"), "module example.com/b\n\ngo 1.22\n").unwrap();
+    };
+    let a = tempfile::tempdir().unwrap();
+    files(a.path());
+    let bin = env!("CARGO_BIN_EXE_urithiru");
+    let cli = |project: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(bin)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["--project", project.to_str().unwrap(), "--prefix", "urithiru-test", "--engine", &engine.to_string(), "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let engine_cmd = |args: &[&str]| std::process::Command::new(engine.to_string()).args(args).output().unwrap();
+    let _a = Throwaway(Container::new(a.path(), Profile::new("urithiru-test", state.path().join("a"))).with_engine(engine));
+
+    let tarball = state.path().join("baked.tar");
+    let baked = cli(a.path(), &["env", "bake", "--save", tarball.to_str().unwrap()]);
+    let tag = baked["image"].as_str().unwrap().to_string();
+    assert!(tag.starts_with("urithiru-test-ready-baked:"), "{tag}");
+    assert!(std::fs::metadata(&tarball).unwrap().len() > 1_000_000);
+
+    // As on another machine: the image is gone, then loaded from the file.
+    assert!(engine_cmd(&["rmi", "-f", &tag]).status.success());
+    let loaded = engine_cmd(&["load", "-i", tarball.to_str().unwrap()]);
+    assert!(loaded.status.success(), "{}", String::from_utf8_lossy(&loaded.stderr));
+
+    let b = tempfile::tempdir().unwrap();
+    files(b.path());
+    let _b = Throwaway(Container::new(b.path(), Profile::new("urithiru-test", state.path().join("b"))).with_engine(engine));
+    cli(b.path(), &["--image", &tag, "--network", "none", "start"]);
+    let run = |cmd: &str| cli(b.path(), &["exec", cmd])["stdout"].as_str().unwrap().trim().to_string();
+    assert!(run("node --version").starts_with("v20."));
+    assert!(run("go version").contains("go1.22."));
+    let name = urithiru::name_for("urithiru-test", &b.path().canonicalize().unwrap());
+    let mounts = String::from_utf8_lossy(&engine_cmd(&["inspect", "--format", "{{json .Mounts}}", &name]).stdout).to_string();
+    assert!(!mounts.contains("urithiru-mise"), "no runtimes volume: {mounts}");
+
+    drop(_b);
+    let _ = engine_cmd(&["rmi", "-f", &tag]);
+}
