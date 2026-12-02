@@ -2,6 +2,8 @@
 
 Status: **Revision 4. Sections 1 and 2 signed off by the owner on 2026-12-01; P12's wording broadened and re-signed on 2026-12-02; A17 added and signed off on 2026-12-02.** Changes to sections 1 or 2 need a new sign-off, recorded here.
 
+**Revision 5, proposed, not yet signed off (2026-12-02):** P7, P8 and P10 were fixed (Urithiru #16, #17, #18), so their notes on the old code now say what the code does. P10's last bullet says which `ensure` it means. A10 narrows to containers without a pidfd. Each change is marked *(Proposed, revision 5.)* below.
+
 Revision 4 (2026-12-02): a new assumption, A17, for P9, signed off by the owner. It records a pipe leak found in Syl's tests on macOS; the fix is in `src/spawn.rs`.
 
 Revision 3 (2026-12-02): P12 covered clients that "differ in options, or in engine". Since Phase 1 the container label covers its whole definition, so clients differing in image, mounts, environment or user clash the same way; P12 now says so. The rest of the work follows from this file. "Correct" means "matches this spec". The human owns sections 1 (properties) and 2 (assumptions); the agent drafts them and owns everything downstream. Code is not changed until sections 1 and 2 are signed off.
@@ -104,15 +106,15 @@ Within a bounded time after `exec` or `exec_argv` returns `TimedOut` or `Cancell
 - processes forked during cleanup;
 - a process the engine starts only after the cancel. This happens when the cancel arrives just after the exec request.
 
-*Suspected gaps in the current code:*
-- `kill_tagged` scans `/proc` once, so a tagged process forked during the scan can survive.
-- If the engine starts the command after the scan has already found nothing, nothing ever kills it.
-- The in-container `timeout -s KILL` backstop only reaches `timeout`'s own process group.
+*(Proposed, revision 5.)* *How the code meets it (since #16):*
+- The cleanup scans `/proc` until a pass finds nothing, so a process forked during a pass is found by the next one. Passes stop at 1,000.
+- The cleanup first leaves a tombstone, and every exec checks for it before its command runs, so a command the engine starts after the cleanup never runs.
+- *Still true:* if the cleanup can't run (A9 fails), the in-container `timeout -s KILL` backstop only reaches `timeout`'s own process group.
 
 #### P8. Cleanup is confined to its own command (S, R, T)
 `kill_tagged(tag)` sends signals only to processes whose initial environment contains `URITHIRU_EXEC=<tag>` exactly. It never touches other execs, other sessions, or the container's PID 1.
 
-*Suspected gap:* a pid read from `/proc` can exit and be reused before `kill` runs (see A10).
+*(Proposed, revision 5.)* *How the code meets it (since #17):* the cleanup opens a pidfd for each pid before it reads that pid's environment, and kills through the pidfd. So a pid that's reused during the scan is never hit. Without a pidfd (no python3 3.9+, or Linux before 5.3), it checks the process's start time just before the kill, which narrows that window but doesn't close it (A10).
 
 #### P9. Exec returns on time (S, R)
 `exec` and `exec_argv` return within `timeout + 10 s` (the `kill_tagged` bound) plus scheduling slack, even if the command ignores signals or the engine hangs. Cancellation is likewise observed within 10 s.
@@ -125,9 +127,9 @@ When `exec` or `exec_argv` returns normally, with any exit code, Urithiru signal
 #### P10. OOM kills go only to commands that could have caused them (A, T, S)
 - The count reported for a command is 0 when it cannot be read. Computing it never panics or overflows.
 - A kill is reported only to commands that were running when it happened, so never to one that started afterwards. Several overlapping commands may all report the same kill.
-- No kill from before the client's latest `start_or_resume` or `ensure` is reported.
+- No kill from before the client's latest start is reported: its latest `start_or_resume`, or `ensure` that restarted the container. *(Proposed, revision 5: was "latest `start_or_resume` or `ensure`", which could include an `ensure` that found the container running and did nothing.)*
 
-*Expected to fail on the current code.* `new_oom_kills` swaps a per-client counter, so a command that started after a kill but finished first collects it. Attributing a kill to exactly the command that caused it is not promised (section 1.5).
+*(Proposed, revision 5.)* *How the code meets it (since #18):* each exec reads the container's kill count just before and just after its command, while its own process is alive. It reports the count at the end less the later of the count at its start and the count at the client's latest start (`urithiru_core::oom_kills_during`, proved in Lean). Attributing a kill to exactly the command that caused it is not promised (section 1.5).
 
 ## 1.5 Gaps: recorded, not promised
 
@@ -148,7 +150,7 @@ When `exec` or `exec_argv` returns normally, with any exit code, Urithiru signal
 | A7 | The 10-hex-character (40-bit) SHA-256 prefix differs for every project on the host. | P1, P5, P6, P11 | Collision. Negligible below about 10⁵ projects. |
 | A8 | Every process a command starts keeps `URITHIRU_EXEC=<tag>` in its initial environment (`/proc/<pid>/environ`). | P7 | `env -i`, `sudo` with env reset, or a daemon started through a supervisor outside the tag. |
 | A9 | When a command is cancelled or times out, the container is running, and `kill_tagged`'s engine `exec` gets to run within 10 s. | P7 | The engine is hung, or the container is stopped. The in-container `timeout` then covers only its own process group. |
-| A10 | Exec tags (`pid-seq-nanos`) are unique across all processes that exec into the container, and a pid found in `/proc` names the same process when `kill` reaches it. | P8 | Tags: PID reuse within one second together with an equal sequence number and equal nanoseconds, or clients on different hosts sharing one engine. Pids: reuse between the scan and the `kill`, made likely by a fork storm inside the container's PID namespace. |
+| A10 | Exec tags (`pid-seq-nanos`) are unique across all processes that exec into the container. In a container where the cleanup has no pidfd (no python3 3.9+, or Linux before 5.3), also: a pid found in `/proc` names the same process when `kill` reaches it. *(Proposed, revision 5: the pid half applied to every container.)* | P8 | Tags: PID reuse within one second together with an equal sequence number and equal nanoseconds, or clients on different hosts sharing one engine. Pids, without a pidfd: reuse between the start-time check and the `kill`, made likely by a fork storm inside the container's PID namespace. |
 | A11 | Inside the container, `/proc` is visible, `kill` works, `/proc/<pid>/environ` is readable for the command's processes, and the cgroup's `memory.events` (v2) or `oom_control` (v1) is readable. | P7, P8, P10 | Rootless engines with restricted `/proc`; a cgroup v1 layout that differs; commands running as another user than the cleanup (for example the planned host-uid mode under rootful Docker, or setuid binaries). |
 | A12 | The host's monotonic clock and tokio's timer advance normally. | P9 | A suspended laptop or VM. |
 | A13 | A client process may crash at any point, including between `run` and the marker write. The model includes crashes, so this is not an assumption. It is listed here so it isn't forgotten. | — | — |
@@ -290,7 +292,7 @@ Results, all in `scripts/check-veil.sh`:
 
 **Still to do:**
 - **Refinement:** connect `decide` to the model's actions by proof (`step_sim`), not only by review.
-- **P7 and P10:** fix them and simulate them.
+- **P7 and P10:** fixed (#16, #18), with P8 (#17); the process simulation planned above isn't built.
 - **P11 and engine restarts:** the model checks lost mounts, but not P11's two projects and shared image, and not full restarts.
 - **Try reconstructing the SMT proof for the kernel.**
 
