@@ -71,6 +71,22 @@ Languages a project declares are installed with [mise](https://mise.jdx.dev) int
 - **Pruning:** the installer records which install directories each project uses. `Container::prune_runtimes` removes those no project has used in 90 days.
 - **Turning it off:** set `Profile.runtimes` to `false`. It's also off when the profile names its own base image, since that image may not have mise.
 
+## devcontainer.json
+
+When a repo has `.devcontainer/devcontainer.json` (or `.devcontainer.json`), a caller can pass it in through `devcontainer::load` and `Profile.devcontainer`. This is what Urithiru does with it:
+
+- **Base:** `image`, or `build` with a Dockerfile (plus its context, args and target), becomes the base. The profile's setup and packages layers go on top of it. Runtimes are off, because the devcontainer brings its own languages.
+- **Features** from ghcr.io or a local folder are fetched on the host with `curl`, and each download is checked against its digest. Pins in `devcontainer-lock.json` are honoured. The Features are built as one layer, with their options as environment variables and their declared `containerEnv` as `ENV`.
+- **Environment:** `containerEnv` and `remoteEnv` are set in the container. `${containerEnv:...}` and `${containerWorkspaceFolder}` are substituted. `${localEnv:...}` never is, because it would copy your host's environment, secrets included, into the container.
+- **Lifecycle commands:** `onCreateCommand`, `updateContentCommand` and `postCreateCommand` run once, when the container is created. `postStartCommand` runs on every start. Failures are reported, not fatal.
+- **Trust:** a Dockerfile, Features and lifecycle commands are scripts the repo chose, so they run only when the caller sets `Profile.devcontainer_trusted`, after asking its user about `Devcontainer::fingerprint`. Until then Urithiru uses its own base and says why. A plain image needs no trust.
+- **Ignored and reported:**
+  - `runArgs`, `privileged`, `capAdd`, `securityOpt` and `mounts`, because they would widen the container's access;
+  - `initializeCommand`, which runs on the host;
+  - `remoteUser` and `containerUser`: commands run as `RunAs` decides;
+  - `forwardPorts`.
+- **Not supported:** Docker Compose.
+
 ## How commands run
 
 - Each command gets `URITHIRU_EXEC=<tag>` in its environment. On a timeout or cancel, every process in the container with that tag is killed, including ones that left the command's process group (`setsid`, test harnesses, background servers). Each command also runs under `timeout -s KILL` in the container as a backstop.

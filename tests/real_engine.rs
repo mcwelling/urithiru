@@ -196,3 +196,58 @@ async fn a_package_list_is_one_layer() {
     let installed = sh(c, "dpkg-query -W -f '${Package} ${Status}\\n' libpq-dev protobuf-compiler").await;
     assert_eq!(installed, "libpq-dev install ok installed\nprotobuf-compiler install ok installed");
 }
+
+/// Phase 3's devcontainer half: a repo with a typical devcontainer.json
+/// works without changes, once trusted, and is ignored until then.
+#[tokio::test]
+#[ignore]
+async fn a_typical_devcontainer_json_works_once_trusted() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join(".devcontainer")).unwrap();
+    std::fs::write(
+        project.path().join(".devcontainer/devcontainer.json"),
+        r#"{
+          // As a repo would write it.
+          "name": "Node app",
+          "image": "mcr.microsoft.com/devcontainers/base:trixie",
+          "features": {
+            "ghcr.io/devcontainers/features/node:1": { "version": "20" },
+            "ghcr.io/devcontainers/features/github-cli:1": {},
+          },
+          "containerEnv": { "APP_ENV": "dev" },
+          "remoteEnv": { "PATH": "${containerEnv:PATH}:/workspace/bin" },
+          "postCreateCommand": "node --version > /tmp/created",
+          "postStartCommand": "echo start >> /tmp/starts",
+          "remoteUser": "vscode",
+          "forwardPorts": [3000],
+        }"#,
+    )
+    .unwrap();
+    let dc = urithiru::devcontainer::load(project.path()).unwrap().unwrap();
+    assert!(dc.needs_trust());
+
+    let mut profile = Profile::new("urithiru-test", state.path().join("marker"));
+    profile.devcontainer = Some(dc.clone());
+    // Untrusted: Urithiru's own base, and the start says why.
+    let untrusted = Container::new(project.path(), profile.clone()).with_engine(engine);
+    assert!(untrusted.image().starts_with("urithiru-base:"));
+
+    profile.devcontainer_trusted = true;
+    let c = Container::new(project.path(), profile).with_engine(engine);
+    let t = Throwaway(c);
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    let c = &t.0;
+    assert!(sh(c, "node --version").await.starts_with("v20."), "the node Feature");
+    sh(c, "gh --version").await;
+    assert_eq!(sh(c, "echo $APP_ENV").await, "dev");
+    assert!(sh(c, "echo $PATH").await.ends_with(":/workspace/bin"));
+    assert!(sh(c, "cat /tmp/created").await.starts_with("v20."), "postCreateCommand ran after the Features");
+    assert_eq!(sh(c, "cat /tmp/starts").await, "start");
+    // A restart runs postStartCommand again, but not postCreateCommand.
+    sh(c, "rm /tmp/created").await;
+    c.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    assert_eq!(sh(c, "cat /tmp/starts").await, "start\nstart");
+    assert!(c.exec("test -e /tmp/created", Duration::from_secs(10), &CancellationToken::new()).await.unwrap().code == Some(1));
+}
