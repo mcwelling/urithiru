@@ -158,7 +158,9 @@ Several clients may share one project's container: several Syl sessions, or Syl 
 - A client whose definition differs (options, user, image, mounts, environment) uses the container as it is, and says so.
 - A client on the other engine is refused.
 
-The one exception is a mount check that ran and found `/workspace` unmounted. The decisions are in `crates/urithiru-core`, proved in Lean against the design's model; see [docs/ledger.md](docs/ledger.md).
+The one exception is a mount check that ran and found `/workspace` unmounted.
+
+When a client is done, `Container::remove_if_unused` ends its session and removes the container only if no other session is open. Use it in place of `remove`, which removes the container whatever other sessions are open (it's the caller's explicit decision, and P1 doesn't cover it). The decisions are in `crates/urithiru-core`, proved in Lean against the design's model; see [docs/ledger.md](docs/ledger.md).
 
 ## How commands run
 

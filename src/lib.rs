@@ -1575,6 +1575,23 @@ impl Container {
     /// using the profile, so it is removed only if no container uses it:
     /// no `-f`, which on Podman would first remove other projects'
     /// containers (spec P11).
+    /// End this client's session and remove the container only if no other
+    /// client's session is open: what a client should do when it's done, in
+    /// place of [`Container::remove`], so it doesn't take the container from
+    /// another session on the same project (P1). Returns whether it removed
+    /// it. Held under the start lock, so it can't race a start.
+    pub fn remove_if_unused(&self) -> anyhow::Result<bool> {
+        let _held = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let _start = self.start_lock()?;
+        self.close_session();
+        if urithiru_core::leave_removes(self.others_in_session()?) {
+            self.remove_container(false);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Remove the container (the caller's decision: not covered by P1) and
     /// end this client's session; `hard` also removes the profile's image if
     /// no container uses it.
@@ -2776,6 +2793,32 @@ exit 0
             false
         });
         assert!(started, "fresh was still refused after the session ended");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("rm -f demo-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaving_removes_the_container_only_when_no_one_else_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        let client = || {
+            Container::new(dir.path(), Profile::new("demo", dir.path().join("marker")))
+                .with_podman(&bin)
+                .with_options(ContainerOptions { run_as: RunAs::Root, ..Default::default() })
+        };
+        let (a, b) = (client(), client());
+        a.start_or_resume(false, &|_| {}).unwrap();
+        b.start_or_resume(false, &|_| {}).unwrap();
+        std::fs::write(&log, "").unwrap();
+        assert!(!a.remove_if_unused().unwrap(), "B is still using it");
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("rm -f"));
+        // The last one out removes it (retried: a released lock can look held
+        // for a moment while this process forks for other tests).
+        let removed = (0..200).any(|_| b.remove_if_unused().unwrap() || {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        });
+        assert!(removed);
         assert!(std::fs::read_to_string(&log).unwrap().contains("rm -f demo-"));
     }
 }

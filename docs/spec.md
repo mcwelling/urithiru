@@ -283,6 +283,8 @@ Results, all in `scripts/check-veil.sh`:
 
 `verification/aeneas` proves, kernel-checked with standard axioms only, that `decide` never removes the container while another session is open, refuses `fresh` and the other engine under a session, and resumes a sound marked container, and that only a mount check that ran and found the mount lost recreates. A mutant (recreate in place of adopt) breaks the first proof. See [`ledger.md`](ledger.md) for what's proved, tested and assumed.
 
+**Leaving (2026-12-02).** `Container::remove_if_unused` ends a client's session and, under the start lock, removes the container only if no other session is open. The model gains a `leave` action: the fixed design still shows no violation (4,362,832 states), its invariants are still inductive (456 goals, SMT-trusted), and a mutant whose leave removes regardless (Syl's old exit) breaks P1. Kernel-checked: `leave_removes_only_unused`.
+
 **Still to do:**
 - **Refinement:** connect `decide` to the model's actions by proof (`step_sim`), not only by review.
 - **P7 and P10:** fix them and simulate them.

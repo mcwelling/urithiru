@@ -156,8 +156,14 @@ def removes (d : Decision) : Result Bool := do
   | Decision.RefuseOtherEngine => ok false
   | Decision.RefuseBusy => ok false
 
+/-- [urithiru_core::leave_removes]:
+    Source: 'crates/urithiru-core/src/lib.rs', lines 109:0-111:1
+    Visibility: public -/
+def leave_removes (others_in_session : Bool) : Result Bool := do
+  ok (¬ others_in_session)
+
 /-- [urithiru_core::MountCheck]
-    Source: 'crates/urithiru-core/src/lib.rs', lines 109:0-117:1
+    Source: 'crates/urithiru-core/src/lib.rs', lines 116:0-124:1
     Visibility: public -/
 @[discriminant isize]
 inductive MountCheck where
@@ -166,28 +172,28 @@ inductive MountCheck where
 | ExecFailed : MountCheck
 
 /-- [urithiru_core::{impl core::clone::Clone for urithiru_core::MountCheck}::clone]:
-    Source: 'crates/urithiru-core/src/lib.rs', lines 108:9-108:14
+    Source: 'crates/urithiru-core/src/lib.rs', lines 115:9-115:14
     Visibility: public -/
 def MountCheck.Insts.CoreCloneClone.clone
   (self : MountCheck) : Result MountCheck := do
   ok self
 
 /-- Trait implementation: [urithiru_core::{impl core::clone::Clone for urithiru_core::MountCheck}]
-    Source: 'crates/urithiru-core/src/lib.rs', lines 108:9-108:14 -/
+    Source: 'crates/urithiru-core/src/lib.rs', lines 115:9-115:14 -/
 @[reducible]
 def MountCheck.Insts.CoreCloneClone : core.clone.Clone MountCheck := {
   clone := MountCheck.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [urithiru_core::{impl core::marker::Copy for urithiru_core::MountCheck}]
-    Source: 'crates/urithiru-core/src/lib.rs', lines 108:16-108:20 -/
+    Source: 'crates/urithiru-core/src/lib.rs', lines 115:16-115:20 -/
 @[reducible]
 def MountCheck.Insts.CoreMarkerCopy : core.marker.Copy MountCheck := {
   cloneInst := MountCheck.Insts.CoreCloneClone
 }
 
 /-- [urithiru_core::AfterResume]
-    Source: 'crates/urithiru-core/src/lib.rs', lines 122:0-128:1
+    Source: 'crates/urithiru-core/src/lib.rs', lines 129:0-135:1
     Visibility: public -/
 @[discriminant isize]
 inductive AfterResume where
@@ -196,28 +202,28 @@ inductive AfterResume where
 | KeepUnchecked : AfterResume
 
 /-- [urithiru_core::{impl core::clone::Clone for urithiru_core::AfterResume}::clone]:
-    Source: 'crates/urithiru-core/src/lib.rs', lines 121:9-121:14
+    Source: 'crates/urithiru-core/src/lib.rs', lines 128:9-128:14
     Visibility: public -/
 def AfterResume.Insts.CoreCloneClone.clone
   (self : AfterResume) : Result AfterResume := do
   ok self
 
 /-- Trait implementation: [urithiru_core::{impl core::clone::Clone for urithiru_core::AfterResume}]
-    Source: 'crates/urithiru-core/src/lib.rs', lines 121:9-121:14 -/
+    Source: 'crates/urithiru-core/src/lib.rs', lines 128:9-128:14 -/
 @[reducible]
 def AfterResume.Insts.CoreCloneClone : core.clone.Clone AfterResume := {
   clone := AfterResume.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [urithiru_core::{impl core::marker::Copy for urithiru_core::AfterResume}]
-    Source: 'crates/urithiru-core/src/lib.rs', lines 121:16-121:20 -/
+    Source: 'crates/urithiru-core/src/lib.rs', lines 128:16-128:20 -/
 @[reducible]
 def AfterResume.Insts.CoreMarkerCopy : core.marker.Copy AfterResume := {
   cloneInst := AfterResume.Insts.CoreCloneClone
 }
 
 /-- [urithiru_core::after_resume]:
-    Source: 'crates/urithiru-core/src/lib.rs', lines 130:0-136:1
+    Source: 'crates/urithiru-core/src/lib.rs', lines 137:0-143:1
     Visibility: public -/
 def after_resume (m : MountCheck) : Result AfterResume := do
   match m with
@@ -226,7 +232,7 @@ def after_resume (m : MountCheck) : Result AfterResume := do
   | MountCheck.ExecFailed => ok AfterResume.KeepUnchecked
 
 /-- [urithiru_core::mount_check]:
-    Source: 'crates/urithiru-core/src/lib.rs', lines 141:0-149:1
+    Source: 'crates/urithiru-core/src/lib.rs', lines 148:0-156:1
     Visibility: public -/
 def mount_check (exit_code : Std.I32) : Result MountCheck := do
   if exit_code = 0#i32

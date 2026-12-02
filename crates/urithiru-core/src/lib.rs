@@ -103,6 +103,13 @@ pub fn removes(d: Decision) -> bool {
     }
 }
 
+/// Whether a client leaving (`remove_if_unused`) removes the container:
+/// only if no other session is open. Its own session has ended first, and
+/// the start lock is held, so no start can open one in between.
+pub fn leave_removes(others_in_session: bool) -> bool {
+    !others_in_session
+}
+
 /// The mount check after a start.
 #[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
 #[derive(Clone, Copy)]
@@ -197,6 +204,12 @@ mod tests {
         assert_eq!(o(false, Marker::OtherEngine, true, false), Decision::Recreate);
         assert_eq!(o(false, Marker::Stale, true, true), Decision::RefuseBusy);
         assert_eq!(o(false, Marker::Absent, false, false), Decision::Recreate);
+    }
+
+    #[test]
+    fn leaving_removes_only_an_unused_container() {
+        assert!(leave_removes(false));
+        assert!(!leave_removes(true));
     }
 
     #[test]
