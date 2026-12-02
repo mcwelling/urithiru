@@ -276,8 +276,15 @@ Results, all in `scripts/check-veil.sh`:
 - **Given the guard, the atomic marker and the engine in the marker aren't needed by any property.** A torn marker now makes a start refuse, or replace a container nobody is using; a client on another engine is refused by the guard. Both stay in the design as hardening: the atomic write means A5 no longer has to hold, and recording the engine lets the error name it.
 - **The first model check took 3 clients and 4 ids and was stopped after 20 minutes without a result,** once mounts could be lost at any moment. Small instances are for finding bugs; the guarantee for any size is the invariant proof.
 
+**Implemented (2026-12-02, `lifecycle-fix`).** `crates/urithiru-core` holds the decision as pure Rust: `decide`, `after_resume` and `mount_check`, the model's `inspect` and mount-check steps. `src/lib.rs`'s `start_or_resume_locked` drives it:
+- the start lock: an exclusive `flock` on `<marker>.lock`;
+- the session lock: a shared `flock` on `<marker>.session`, held for the life of the client, and probed with a non-blocking exclusive try;
+- a marker written atomically as `<engine> <id>`.
+
+`verification/aeneas` proves, kernel-checked with standard axioms only, that `decide` never removes the container while another session is open, refuses `fresh` and the other engine under a session, and resumes a sound marked container, and that only a mount check that ran and found the mount lost recreates. A mutant (recreate in place of adopt) breaks the first proof. See [`ledger.md`](ledger.md) for what's proved, tested and assumed.
+
 **Still to do:**
-- **Implement the design** in `src/lib.rs` (a pure lifecycle core, with Aeneas proofs of its decision table) and connect it to this model.
+- **Refinement:** connect `decide` to the model's actions by proof (`step_sim`), not only by review.
 - **P7 and P10:** fix them and simulate them.
 - **P11 and engine restarts:** the model checks lost mounts, but not P11's two projects and shared image, and not full restarts.
 - **Try reconstructing the SMT proof for the kernel.**

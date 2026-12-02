@@ -399,7 +399,12 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml_edit",
+ "urithiru-core",
 ]
+
+[[package]]
+name = "urithiru-core"
+version = "0.1.0"
 
 [[package]]
 name = "version_check"
