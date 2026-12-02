@@ -86,6 +86,12 @@ As the host user, commands get `HOME=/home/urithiru` and a passwd entry for thei
 
 A container is recreated when anything it was created with changes: its image, mounts, environment, user, or limits.
 
+### SELinux
+
+On a host enforcing SELinux (Fedora, RHEL and the like), a container can't read a bind mount whose files aren't labelled for containers, whatever their owner. There, Urithiru mounts the project with `:z`, a shared label, since several sessions may share one container. Other mounts are relabelled only if their `Mount` asks (`Relabel::Shared` or `Relabel::Private`), because relabelling changes the host files' labels: never do it to a home directory or `~/.ssh`, whose labels the host's own tools rely on. Mount a copy instead.
+
+Detection reads `/sys/fs/selinux/enforce`. `URITHIRU_SELINUX=1` or `0`, or `Container::with_selinux`, overrides it, for example for an engine on another host. Podman's VM on macOS doesn't need it.
+
 ## Requirements
 
 Podman 4 or later, or Docker 20.10 or later. On macOS and Windows, a running `podman machine` or Docker Desktop (or OrbStack, Colima).

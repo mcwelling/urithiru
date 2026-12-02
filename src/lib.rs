@@ -131,21 +131,69 @@ pub struct Mount {
     pub host: PathBuf,
     pub container: String,
     pub read_only: bool,
+    /// How the host files are labelled for SELinux, on hosts that enforce
+    /// it. Elsewhere it has no effect.
+    pub relabel: Relabel,
+}
+
+/// SELinux relabelling of a mount's host files (`:z` / `:Z`). On a host
+/// enforcing SELinux, a container can't read a bind mount whose files
+/// aren't labelled for containers, whatever their owner. Relabelling
+/// changes the files' labels on the host, so it belongs only on
+/// directories dedicated to containers: never on a home directory or
+/// `~/.ssh`, whose labels the host's own tools rely on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Relabel {
+    /// Leave the labels alone. Inside the project, the project's own
+    /// relabel already covers it; outside, the container may be refused.
+    #[default]
+    None,
+    /// `:z`, a label any container may use.
+    Shared,
+    /// `:Z`, a label private to this container.
+    Private,
 }
 
 impl Mount {
     pub fn read_only(host: impl Into<PathBuf>, container: impl Into<String>) -> Self {
-        Mount { host: host.into(), container: container.into(), read_only: true }
+        Mount { host: host.into(), container: container.into(), read_only: true, relabel: Relabel::None }
     }
 
     pub fn read_write(host: impl Into<PathBuf>, container: impl Into<String>) -> Self {
-        Mount { host: host.into(), container: container.into(), read_only: false }
+        Mount { host: host.into(), container: container.into(), read_only: false, relabel: Relabel::None }
     }
 
-    fn arg(&self) -> String {
-        let mode = if self.read_only { "ro" } else { "rw" };
-        format!("{}:{}:{mode}", self.host.to_string_lossy(), self.container)
+    /// The same mount, relabelled this way on SELinux hosts.
+    pub fn relabel(mut self, relabel: Relabel) -> Self {
+        self.relabel = relabel;
+        self
     }
+
+    /// The `-v` argument; with `selinux`, the relabel option too.
+    fn arg(&self, selinux: bool) -> String {
+        let mode = if self.read_only { "ro" } else { "rw" };
+        let label = match (selinux, self.relabel) {
+            (true, Relabel::Shared) => ",z",
+            (true, Relabel::Private) => ",Z",
+            _ => "",
+        };
+        format!("{}:{}:{mode}{label}", self.host.to_string_lossy(), self.container)
+    }
+}
+
+/// Whether this machine enforces SELinux (Fedora, RHEL and the like), in
+/// which case bind mounts need relabelling. `URITHIRU_SELINUX=1` or `0`
+/// overrides the check, for an engine on another host or for tests.
+/// Podman's VM on macOS doesn't count: its shared folders are labelled
+/// for containers already.
+pub fn selinux_enforcing() -> bool {
+    match std::env::var("URITHIRU_SELINUX").ok().as_deref().map(str::trim) {
+        Some("1") => return true,
+        Some("0") => return false,
+        _ => {}
+    }
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string("/sys/fs/selinux/enforce").is_ok_and(|s| s.trim() == "1")
 }
 
 /// What one caller's containers look like: their names, images, mounts and
@@ -348,6 +396,8 @@ pub struct Container {
     engine: Option<Engine>,
     /// Its command, when not the usual one on `PATH`.
     bin: Option<PathBuf>,
+    /// Whether to relabel mounts for SELinux; `None` checks this machine.
+    selinux: Option<bool>,
     /// Where the project is mounted inside the container.
     workdir: String,
     options: ContainerOptions,
@@ -599,6 +649,7 @@ impl Container {
             project_dir: dir,
             engine: None,
             bin: None,
+            selinux: None,
             workdir: WORKDIR.to_string(),
             options: ContainerOptions::default(),
             lifecycle: Default::default(),
@@ -713,6 +764,17 @@ impl Container {
         self.with_engine_binary(Engine::Podman, bin)
     }
 
+    /// Relabel mounts for SELinux, or not, instead of checking this machine
+    /// (for an engine on another host).
+    pub fn with_selinux(mut self, on: bool) -> Self {
+        self.selinux = Some(on);
+        self
+    }
+
+    fn selinux(&self) -> bool {
+        self.selinux.unwrap_or_else(selinux_enforcing)
+    }
+
     /// The engine commands go to.
     pub fn engine(&self) -> Engine {
         self.engine.unwrap_or_else(Engine::detect)
@@ -773,7 +835,13 @@ impl Container {
     fn container_label(&self, image: &str) -> String {
         let p = &self.profile;
         let mut parts: Vec<String> = vec!["container".into(), image.into()];
-        parts.extend(p.mounts.iter().map(Mount::arg));
+        let selinux = self.selinux();
+        parts.extend(p.mounts.iter().map(|m| m.arg(selinux)));
+        // The project's own relabel; only when on, so other hosts keep the
+        // labels their containers already have.
+        if selinux {
+            parts.push("project:z".into());
+        }
         parts.extend(p.env.iter().cloned());
         let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
         let user = match self.host_user() {
@@ -1074,9 +1142,12 @@ impl Container {
         for e in &p.env {
             args.extend(["-e".into(), e.clone()]);
         }
-        args.extend(["-v".into(), Mount::read_write(&self.project_dir, WORKDIR).arg()]);
+        // The project is the container's own directory: a shared label, since
+        // sessions of several clients may share the container.
+        let selinux = self.selinux();
+        args.extend(["-v".into(), Mount::read_write(&self.project_dir, WORKDIR).relabel(Relabel::Shared).arg(selinux)]);
         for m in &p.mounts {
-            args.extend(["-v".into(), m.arg()]);
+            args.extend(["-v".into(), m.arg(selinux)]);
         }
         args.extend(self.options.cpus.as_ref().map(|c| format!("--cpus={c}")));
         args.extend(self.options.network.as_ref().map(|n| format!("--network={n}")));
@@ -1822,5 +1893,45 @@ exit 0
         let after = calls.find("echo after-start").expect("after-start");
         assert!(setup < after, "{calls}");
         assert!(calls.contains("getent passwd"), "{calls}");
+    }
+
+    #[test]
+    fn mounts_are_relabelled_only_on_selinux_hosts() {
+        let m = Mount::read_only("/h", "/c");
+        assert_eq!(m.arg(true), "/h:/c:ro");
+        assert_eq!(m.clone().relabel(Relabel::Private).arg(true), "/h:/c:ro,Z");
+        assert_eq!(m.clone().relabel(Relabel::Private).arg(false), "/h:/c:ro");
+        assert_eq!(Mount::read_write("/h", "/c").relabel(Relabel::Shared).arg(true), "/h:/c:rw,z");
+    }
+
+    #[test]
+    fn on_selinux_the_project_gets_a_shared_label_and_other_mounts_keep_theirs() {
+        let mut p = Profile::new("demo", "/m");
+        p.mounts.push(Mount::read_only("/home/me/.ssh", "/run/ssh"));
+        p.mounts.push(Mount::read_only("/run/user/1/keys", "/run/keys").relabel(Relabel::Private));
+        let make = |on| {
+            Container::new(Path::new("/nonexistent/proj"), p.clone())
+                .with_engine_binary(Engine::Podman, "/nonexistent")
+                .with_options(ContainerOptions { run_as: RunAs::Root, ..Default::default() })
+                .with_selinux(on)
+        };
+        let on = make(true).run_args("img:1");
+        assert!(on.contains(&"/nonexistent/proj:/workspace:rw,z".to_string()), "{on:?}");
+        // Never relabel what the host relies on, such as ~/.ssh.
+        assert!(on.contains(&"/home/me/.ssh:/run/ssh:ro".to_string()), "{on:?}");
+        assert!(on.contains(&"/run/user/1/keys:/run/keys:ro,Z".to_string()), "{on:?}");
+        let off = make(false).run_args("img:1");
+        assert!(off.contains(&"/nonexistent/proj:/workspace:rw".to_string()), "{off:?}");
+        assert!(!off.iter().any(|a| a.ends_with(",z") || a.ends_with(",Z")), "{off:?}");
+        // A change of labelling recreates the container.
+        assert_ne!(make(true).container_label("img:1"), make(false).container_label("img:1"));
+        let plain = |on| {
+            Container::new(Path::new("/nonexistent/proj"), Profile::new("demo", "/m"))
+                .with_engine_binary(Engine::Podman, "/nonexistent")
+                .with_options(ContainerOptions { run_as: RunAs::Root, ..Default::default() })
+                .with_selinux(on)
+                .container_label("img:1")
+        };
+        assert_ne!(plain(true), plain(false), "the project's own relabel counts too");
     }
 }
