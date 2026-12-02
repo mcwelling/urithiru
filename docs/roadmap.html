@@ -96,7 +96,7 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 2 · in progress</div>
+<div class="label">Phase 2 · done</div>
 <h3>Runtimes through mise</h3>
 <p>Decided while building it:</p>
 <ul>
@@ -116,8 +116,22 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 3</div>
+<div class="label">Phase 3 · done when this lands</div>
 <h3>System packages and devcontainer.json</h3>
+<p>Built in two PRs.</p>
+<ul>
+  <li><strong>Packages</strong> (<code>Profile.packages</code>) went in first, without a trust prompt, since only Debian package names pass.</li>
+  <li><strong>devcontainer.json</strong> came second:
+    <ul>
+      <li>An image or Dockerfile becomes the base.</li>
+      <li>Features from ghcr.io or local folders are fetched on the host with checked digests, honouring <code>devcontainer-lock.json</code>, and built as one layer.</li>
+      <li><code>containerEnv</code> and <code>remoteEnv</code> are applied, and the lifecycle commands run.</li>
+      <li>Anything that runs scripts waits for the caller's trust. A plain image doesn't.</li>
+      <li>Commands keep Urithiru's own user rule, runtimes are off on a devcontainer base, and options that widen access (<code>runArgs</code>, <code>privileged</code>, <code>mounts</code>, <code>${localEnv:...}</code>) are reported, never honoured.</li>
+    </ul>
+  </li>
+  <li><strong>Checked on trixie:</strong> the node and github-cli Features, on <code>mcr.microsoft.com/devcontainers/base:trixie</code>. Not yet supported: Docker Compose, Features' <code>dependsOn</code>, and registries other than ghcr.io's anonymous token flow.</li>
+</ul>
 <ul>
   <li>An apt package list from the caller, built as one thin layer over the base and tagged <code>hash(base digest, package list, arch)</code>. This is the tagging scheme OpenHands uses.</li>
   <li>When <code>devcontainer.json</code> is present, use its <code>image</code> (or build its Dockerfile) as the base. Its Features and lifecycle commands are scripts, so Urithiru reports them as needing trust, and the caller asks the user before they run.</li>
