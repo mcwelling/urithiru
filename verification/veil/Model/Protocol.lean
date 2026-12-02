@@ -205,6 +205,18 @@ action wfill (c : client) {
   fresh c := false
 }
 
+-- A client leaves (remove_if_unused): it ends its session and, under the
+-- start lock, removes the container only if no other session is open.
+action leave (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  if ¬ others_in_session c then
+    if held_by_other c then
+      p1bad := true
+    named (ceng c) X := false
+}
+
 action end_session (c : client) {
   require pc c = Idle
   session c X := false
@@ -503,6 +515,18 @@ action wfill (c : client) {
   fresh c := false
 }
 
+-- A client leaves (remove_if_unused): it ends its session and, under the
+-- start lock, removes the container only if no other session is open.
+action leave (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  if ¬ others_in_session c then
+    if held_by_other c then
+      p1bad := true
+    named (ceng c) X := false
+}
+
 action end_session (c : client) {
   require pc c = Idle
   session c X := false
@@ -730,6 +754,18 @@ action wfill (c : client) {
   pc c := Idle
   lk c := false
   fresh c := false
+}
+
+-- A client leaves (remove_if_unused): it ends its session and, under the
+-- start lock, removes the container only if no other session is open.
+action leave (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  if ¬ others_in_session c then
+    if held_by_other c then
+      p1bad := true
+    named (ceng c) X := false
 }
 
 action end_session (c : client) {

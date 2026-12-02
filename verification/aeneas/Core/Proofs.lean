@@ -50,6 +50,12 @@ theorem decide_refuses_fresh_under_a_session (o : Observation)
   subst hf hs
   simp [decide]
 
+/-- P1, for a client leaving: it removes the container only when no other
+session is open. -/
+theorem leave_removes_only_unused (others : Bool) :
+    leave_removes others ⦃ b => (b = true ↔ others = false) ⦄ := by
+  cases others <;> simp [leave_removes]
+
 /-- `removes` names exactly the decision that removes the container. -/
 theorem removes_spec (d : Decision) :
     removes d ⦃ b => (b = true ↔ d = Decision.Recreate) ⦄ := by
@@ -86,5 +92,6 @@ and `Quot.sound`. -/
 #print axioms removes_spec
 #print axioms after_resume_recreates_only_on_a_lost_mount
 #print axioms mount_check_spec
+#print axioms leave_removes_only_unused
 
 end Core

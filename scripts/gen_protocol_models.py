@@ -21,13 +21,16 @@ The design:
                 uses the container instead of recreating it
   engine_marker the marker records the engine; a client on the other engine
                 refuses while a session is open
+  leave_guard   a client leaving (remove_if_unused) ends its session and,
+                under the start lock, removes the container only if no other
+                session is open
 
 Run from anywhere; scripts/check-veil.sh builds and judges them.
 """
 from pathlib import Path
 
 DIR = Path(__file__).resolve().parent.parent / "verification/veil/Model"
-FIXED = dict(lock=True, guard=True, atomic=True, mount_exec=True, fresh_guard=True, adopt=True, engine_marker=True)
+FIXED = dict(lock=True, guard=True, atomic=True, mount_exec=True, fresh_guard=True, adopt=True, engine_marker=True, leave_guard=True)
 
 PROPS = {
     "P1": "safety [P1] ¬ p1bad",
@@ -263,6 +266,24 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("  fresh c := false")
     w("}")
     w("")
+    w("-- A client leaves (remove_if_unused): it ends its session and, under the")
+    w("-- start lock, removes the container only if no other session is open.")
+    w("action leave (c : client) {")
+    w("  require pc c = Idle")
+    if f["lock"]:
+        w("  require lock_free")
+    w("  session c X := false")
+    if f["leave_guard"]:
+        w("  if ¬ others_in_session c then")
+        w("    if held_by_other c then")
+        w("      p1bad := true")
+        w("    named (ceng c) X := false")
+    else:
+        w("  if held_by_other c then")
+        w("    p1bad := true")
+        w("  named (ceng c) X := false")
+    w("}")
+    w("")
     w("action end_session (c : client) {")
     w("  require pc c = Idle")
     w("  session c X := false")
@@ -331,6 +352,7 @@ MUTANTS = [
     ("ExecFailureIsLostMount", {"mount_exec": False}, "P1", "The mount check's failed exec counted as a lost mount."),
     ("FreshUnguarded", {"fresh_guard": False}, "P1", "fresh removes the container while another session is open."),
     ("NoAdopt", {"adopt": False}, "P1", "A client with another definition recreates the container under an open session."),
+    ("LeaveUnguarded", {"leave_guard": False}, "P1", "A client leaving removes the container whatever other sessions are open (Syl's old exit)."),
     # The guard is what covers a torn marker and a marker without the engine:
     # without it, each breaks its property again.
     ("NoGuardTornMarker", {"guard": False, "atomic": False}, "P1", "No session guard on a stale marker, and a truncating marker write: a crash mid-write loses a session's container."),
