@@ -17,6 +17,7 @@ pub mod devcontainer;
 pub mod env;
 pub mod mcp;
 pub mod runtimes;
+pub mod spawn;
 pub use runtimes::InstallReport;
 use tokio_util::sync::CancellationToken;
 
@@ -70,7 +71,7 @@ impl Engine {
             }
             let all = [Engine::Podman, Engine::Docker];
             let probe = |e: Engine, args: &[&str]| {
-                Command::new(e.binary())
+                spawn::close_inherited(&mut Command::new(e.binary()))
                     .args(args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1271,12 +1272,19 @@ impl Container {
         &self.profile
     }
 
+    /// An engine command. Every engine call is made through this or
+    /// `async_cmd`, so none of their children keep another's pipe (see
+    /// `spawn`).
     fn cmd(&self) -> Command {
-        Command::new(self.bin())
+        let mut c = Command::new(self.bin());
+        spawn::close_inherited(&mut c);
+        c
     }
 
     fn async_cmd(&self) -> tokio::process::Command {
-        tokio::process::Command::new(self.bin())
+        let mut c = tokio::process::Command::new(self.bin());
+        spawn::close_inherited_async(&mut c);
+        c
     }
 
     // -----------------------------------------------------------------------

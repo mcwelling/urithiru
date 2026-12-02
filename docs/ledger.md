@@ -34,7 +34,7 @@ The model's `inspect` step and `urithiru_core::decide` are the same decision, wr
 | **P6** deterministic naming | Not modelled. | Not carried. | Unit tests. | A7, A16 |
 | **P7** no leftover processes | Not modelled. | Not carried. | Real tests of timeouts and cancels (Syl's `real_podman.rs`). **Known gaps** (a fork during the scan, a command started after the cancel) **not fixed yet.** | A8, A9 |
 | **P8** cleanup confined | Not modelled. | Not carried. | Unit test of the kill script's match. **PID reuse** between scan and kill is not handled. | A10, A11 |
-| **P9** exec returns on time | Not modelled. | Not carried. | Real timeout test. | A12 |
+| **P9** exec returns on time | Not modelled. | Not carried. | Real timeout test. Unit tests that a child doesn't keep a pipe it inherited by mistake (`spawn.rs`, with a control showing it would without the fix). | A12, A17 |
 | **P10** OOM kills only to commands that could cause them | Not modelled. | Not carried. | **Expected to fail on the current code** (the shared counter); not fixed yet. | A11 |
 | **P11** no cross-project removal | Not modelled. | Not carried. | The code now runs `rmi` without `-f`, so it meets P11 by construction; the real tests don't exercise a second project's container. | A6 |
 | **P12** no mutual recreation | Inductive, SMT-trusted. | **Theorem** `decide_refuses_the_other_engine_in_use`; adopting is covered by `decide_never_removes_under_a_session`. | Mutant (no guard, no engine in the marker) breaks P12. Fake-engine and real tests of adopting. | A2, A15 |
@@ -59,6 +59,8 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 7. `remove_if_unused` holds the start lock, ends its own session before probing, and removes only when `leave_removes` says so. Callers that leave a project use it, not `remove`.
 
 **A finding from the tests:** a released `flock` can look held for a moment while the same process forks a child, because the child holds a copy of every descriptor until it execs. A waiting start just waits; a `fresh` issued in that instant is refused and can be retried. The tests retry for up to two seconds.
+
+**A finding from Syl's tests:** on macOS the standard library makes a pipe and only then marks it close-on-exec, so a child spawned by another thread in between inherits it. A long-lived child (an MCP server, a slow `exec`) then holds the pipe open, and whoever reads it waits past any timeout, which breaks P9. A standalone reproduction stalled 6 of 3,000 short commands under load. Every child Urithiru spawns now closes, just before exec, each descriptor above stderr that isn't close-on-exec (`src/spawn.rs`); the reproduction then stalled none. This relies on every spawn in the process doing the same or being short-lived (**A17**): Syl does the same for its own spawns.
 
 ## Gaps
 

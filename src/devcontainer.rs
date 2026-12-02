@@ -423,7 +423,7 @@ pub fn fetch(features: &[Feature], dc_dir: &Path, into: &Path) -> Result<Vec<Fet
 }
 
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new("curl")
+    let out = crate::spawn::close_inherited(&mut std::process::Command::new("curl"))
         .args(["-fsSL", "--retry", "3", "--max-time", "120"])
         .args(args)
         .output()
@@ -474,7 +474,7 @@ fn fetch_oci(f: &Feature, dest: &Path) -> Result<(), String> {
     }
     let tarball = dest.join(".feature.tar");
     std::fs::write(&tarball, &blob).map_err(|e| e.to_string())?;
-    let st = std::process::Command::new("tar")
+    let st = crate::spawn::close_inherited(&mut std::process::Command::new("tar"))
         .arg("-xf")
         .arg(&tarball)
         .arg("-C")
