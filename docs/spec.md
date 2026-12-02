@@ -2,6 +2,8 @@
 
 Status: **Revision 3. Sections 1 and 2 signed off by the owner on 2026-12-01; P12's wording broadened and re-signed on 2026-12-02.** Changes to sections 1 or 2 need a new sign-off, recorded here.
 
+**Proposed, not yet signed off (2026-12-02):** a new assumption, A17, for P9. It records a pipe leak found in Syl's tests on macOS; the fix is in `src/spawn.rs`.
+
 Revision 3 (2026-12-02): P12 covered clients that "differ in options, or in engine". Since Phase 1 the container label covers its whole definition, so clients differing in image, mounts, environment or user clash the same way; P12 now says so. The rest of the work follows from this file. "Correct" means "matches this spec". The human owns sections 1 (properties) and 2 (assumptions); the agent drafts them and owns everything downstream. Code is not changed until sections 1 and 2 are signed off.
 
 Revision 2 changes, after review:
@@ -153,6 +155,7 @@ When `exec` or `exec_argv` returns normally, with any exit code, Urithiru signal
 | A14 | Nothing inside the container can write the marker file. | P1, P2, P4, P12 | A profile puts the marker in the writable workspace instead of a read-only mount, so code in the container can forge or delete it. Syl's profile satisfies this: `.syl` is mounted read-only. |
 | A15 | Once phase 3 adds it: the marker file's filesystem gives working advisory locks (`flock`) between processes on the host, released when the holding process exits. | P1, P2, P12 | Network filesystems (NFS, SMB) or synced folders with weak lock semantics. |
 | A16 | Every client of a project reaches it through the same canonical path bytes. | P6, P1 | `canonicalize` fails and the code falls back to the path as given. A case-insensitive macOS filesystem may keep two spellings of one path; this is unverified. |
+| A17 | *(Proposed.)* No child process spawned on the host keeps a pipe end it inherited by mistake for longer than a short command runs. Urithiru's children close every inherited descriptor that isn't close-on-exec just before exec; other code in the same process (Syl's own spawns, for example) has to do the same or start only short-lived children. | P9 | On macOS, std marks a new pipe close-on-exec only after making it, so a child another thread spawns in between inherits it. A long-lived child (an MCP server, a slow command) holding the write end keeps whoever reads the pipe waiting past any timeout. |
 
 **Without timing assumptions:** P1–P6, P10, P11 and P12 need no clock, so their failures are protocol bugs, not slow machines. P7, P9 and P13 are the timing-dependent properties. P13 is timing-dependent only in its test: it promises that nothing is sent.
 
