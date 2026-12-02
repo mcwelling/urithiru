@@ -5,10 +5,21 @@
 set -uo pipefail
 ROOT=${0:A:h:h}; source $HOME/.local/share/correctness-toolchain/env.sh
 python3 $ROOT/scripts/gen_lifecycle_models.py
+python3 $ROOT/scripts/gen_protocol_models.py
 $ROOT/scripts/link-veil.sh
 cd $ROOT/verification/veil
 LOG=$ROOT/target/veil.log; mkdir -p ${LOG:h}
-lake build Model.Current > $LOG 2>&1
-python3 $ROOT/scripts/veil_expect.py $LOG Model/Current.lean || exit 1
+# Current: the code as it was (findings). Protocol: the fixed design, its
+# optional fixes, and its invariants for any number of clients. Mutants:
+# one fix off each, each must break its property.
+lake build Model.Current Model.Protocol Model.Mutants > $LOG 2>&1
+python3 $ROOT/scripts/veil_expect.py $LOG Model/Current.lean Model/Protocol.lean Model/Mutants.lean || exit 1
+# The invariants must be proved (a failure shows as ❌ under #check_invariants).
+# (Invariant results read "name ... ❌"; the mutants' expected "❌ Violation" lines don't.)
+if grep -q '\.\.\. ❌' $LOG; then
+  print -u2 "an invariant isn't inductive; see $LOG"; exit 1
+fi
+grep -o 'Trusting SMT solver for [0-9]* goals' $LOG | sed 's/^/note: /'
+
 grep -q 'No satisfying trace' $LOG && { print -u2 "a non-vacuity witness failed; see $LOG"; exit 1; }
 print "veil gate: ok"
