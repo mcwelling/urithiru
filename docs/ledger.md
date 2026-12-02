@@ -33,7 +33,7 @@ The model's `inspect` step and `urithiru_core::decide` are the same decision, wr
 | **P5** legacy removal confined | Not modelled. | Not carried. | Unit tests. | A7 |
 | **P6** deterministic naming | Not modelled. | Not carried. | Unit tests. | A7, A16 |
 | **P7** no leftover processes | Not modelled. | Not carried. | Real tests of timeouts and cancels (Syl's `real_podman.rs`). Both known gaps fixed: the cleanup scans until a pass kills nothing (unit test, Linux: a command forking throughout), and leaves a tombstone that every exec checks before it runs (unit test: a command started after its cleanup never runs, failing without the tombstone). Real-engine test `a_cancelled_command_leaves_nothing_running`: a forking command that times out, and 20 commands cancelled as they start. | A8, A9, A11 |
-| **P8** cleanup confined | Not modelled. | Not carried. | Unit test of the kill script's match. **PID reuse** between scan and kill is not handled. | A10, A11 |
+| **P8** cleanup confined | Not modelled. | Not carried. | Unit test of the kill script's match. PID reuse: the cleanup kills through a pidfd (python3's `os.pidfd_open`), opened before the pid's environment is read, so a reused pid is never hit; this holds by construction and isn't tested, since forcing a pid's reuse needs privileges CI lacks. Unit tests (Linux) that the pidfd scan and the shell fallback each kill only tagged processes, forked ones included. Without python3 3.9+ or Linux 5.3+, the fallback compares the start time before and just before the kill, which narrows the window but doesn't close it. | A10, A11 |
 | **P9** exec returns on time | Not modelled. | Not carried. | Real timeout test. Unit tests that a child doesn't keep a pipe it inherited by mistake (`spawn.rs`, with a control showing it would without the fix). | A12, A17 |
 | **P10** OOM kills only to commands that could cause them | Not modelled. | Not carried. | **Expected to fail on the current code** (the shared counter); not fixed yet. | A11 |
 | **P11** no cross-project removal | Not modelled. | Not carried. | The code now runs `rmi` without `-f`, so it meets P11 by construction; the real tests don't exercise a second project's container. | A6 |
@@ -67,7 +67,8 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 - **Refinement.** No proof that `decide` (and the driver's sequence) refines the Veil model's actions; the connection is by review.
 - **SMT trust.** The model's invariants are cvc5-checked and trusted, not reconstructed for Lean's kernel. Reconstruction hasn't been tried.
 - **Not modelled:** P11's two projects and a shared image; full engine restarts (lost mounts are modelled); P3, P5, P6.
-- **Not fixed:** P8's PID reuse, P10's attribution.
+- **Not fixed:** P10's attribution.
+- **P8 without python3.** In an image with no python3 3.9+, PID reuse is narrowed, not ruled out (A10).
 - **P7's bound under a fork storm.** A command that forks faster than the cleanup kills could keep it scanning; passes stop at 1,000 and the caller stops waiting after 10 s. The process simulation planned in the spec isn't built.
 - **Not in CI:** the Veil and Aeneas gates need the correctness toolchain; they run locally (`scripts/check-veil.sh`, `scripts/verify-aeneas.sh`).
 
