@@ -1,0 +1,11 @@
+[package]
+name = "urithiru-core"
+version = "0.1.0"
+edition = "2021"
+description = "Urithiru's lifecycle decisions as pure functions, extracted to Lean and proved"
+license = "MIT"
+repository = "https://github.com/mcwelling/urithiru"
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(charon)'] }

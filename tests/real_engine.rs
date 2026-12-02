@@ -462,3 +462,58 @@ async fn a_baked_image_runs_offline_without_the_volume() {
     drop(_b);
     let _ = engine_cmd(&["rmi", "-f", &tag]);
 }
+
+/// The fixed lifecycle (spec P1, P2, P12; Model/Protocol.lean): two clients
+/// starting one project at once end with the same container and neither
+/// removes the other's; while sessions are open, fresh is refused and a
+/// client with another definition adopts the container; afterwards fresh
+/// replaces it.
+#[tokio::test]
+#[ignore]
+async fn sessions_keep_their_container_from_other_clients() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let client = |memory: &str| {
+        Container::new(project.path(), Profile::new("urithiru-test", state.path().join("marker")))
+            .with_engine(engine)
+            .with_options(ContainerOptions { memory: memory.into(), ..Default::default() })
+    };
+    let _cleanup = Throwaway(client("1g"));
+    let id_of = |c: &Container| {
+        let out = std::process::Command::new(engine.to_string()).args(["inspect", "--format", "{{.Id}}", c.name()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Two clients at once, as two processes would be.
+    let (a, b) = (client("1g"), client("1g"));
+    let (ta, tb) = (a.clone(), b.clone());
+    let ja = std::thread::spawn(move || ta.start_or_resume(false, &|m| eprintln!("[a] {m}")));
+    let jb = std::thread::spawn(move || tb.start_or_resume(false, &|m| eprintln!("[b] {m}")));
+    ja.join().unwrap().unwrap();
+    jb.join().unwrap().unwrap();
+    let id = id_of(&a);
+    assert!(!id.is_empty());
+    assert!(a.alive() && b.alive());
+
+    // With sessions open: no fresh, and another definition adopts.
+    let err = client("1g").start_or_resume(true, &|m| eprintln!("[c] {m}")).unwrap_err().to_string();
+    assert!(err.contains("another session is using"), "{err}");
+    let msgs = std::sync::Mutex::new(Vec::new());
+    let d = client("2g");
+    d.start_or_resume(false, &|m| msgs.lock().unwrap().push(m.to_string())).unwrap();
+    assert!(msgs.lock().unwrap().iter().any(|m| m.contains("using it as it is")), "{:?}", msgs.lock().unwrap());
+    assert_eq!(id_of(&a), id, "the container is the same one");
+
+    // Sessions end; now fresh replaces it.
+    drop((a, b, d));
+    let e = client("1g");
+    // A session's lock can outlive it by a moment, while the process forks
+    // (a child holds a copy of each descriptor until it execs).
+    let started = (0..200).any(|_| e.start_or_resume(true, &|m| eprintln!("[e] {m}")).is_ok() || {
+        std::thread::sleep(Duration::from_millis(10));
+        false
+    });
+    assert!(started, "fresh was still refused after the sessions ended");
+    assert_ne!(id_of(&e), id, "fresh made a new container");
+}

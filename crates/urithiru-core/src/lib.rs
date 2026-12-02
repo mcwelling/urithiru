@@ -1,0 +1,210 @@
+//! Urithiru's lifecycle decisions, as pure functions: no I/O, no async, no
+//! traits. Charon and Aeneas extract this crate to Lean
+//! (`verification/aeneas/Core/Generated.lean`), where `Core/Proofs.lean`
+//! proves what the spec needs of it. It is the `inspect` and mount-check
+//! steps of the Veil model (`verification/veil/Model/Protocol.lean`), whose
+//! invariants were proved for any number of clients.
+//!
+//! The rules Aeneas needs: `Copy` data and enums, no `==` on `Option`, no
+//! traits, derives behind `cfg_attr(not(charon), ...)`.
+#![forbid(unsafe_code)]
+
+/// What the marker file says, compared with the container on this client's
+/// engine.
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+pub enum Marker {
+    /// No marker (or `fresh`, which ignores it).
+    Absent,
+    /// It names this engine and the live container.
+    Mine,
+    /// It names the other engine.
+    OtherEngine,
+    /// It names this engine, but not the live container (a leftover).
+    Stale,
+}
+
+/// What a start knows when it decides, holding the start lock.
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+pub struct Observation {
+    /// The caller asked to throw the container away.
+    pub fresh: bool,
+    pub marker: Marker,
+    /// The live container's label matches this client's definition.
+    pub label_ok: bool,
+    /// Another client holds the session lock: some session is open.
+    pub others_in_session: bool,
+}
+
+/// What a start does.
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+pub enum Decision {
+    /// Start the existing container.
+    Resume,
+    /// Start the existing container although its definition differs from
+    /// this client's: an open session is using it (P12).
+    Adopt,
+    /// Remove whatever holds the name and create the container again.
+    Recreate,
+    /// `fresh` while another session is open (P1).
+    RefuseFresh,
+    /// The project's container is on the other engine and in use (P12).
+    RefuseOtherEngine,
+    /// The marker names no live container, but a session is open: some other
+    /// client's start is in a state this one can't account for. Unreachable
+    /// with the start lock; refused rather than risked (P1).
+    RefuseBusy,
+}
+
+/// The decision. Every branch that would remove the container first checks
+/// that no other session is open: that guard is what the model showed is
+/// essential.
+pub fn decide(o: Observation) -> Decision {
+    if o.fresh {
+        if o.others_in_session {
+            return Decision::RefuseFresh;
+        }
+        return Decision::Recreate;
+    }
+    match o.marker {
+        Marker::Mine => {
+            if o.label_ok {
+                Decision::Resume
+            } else if o.others_in_session {
+                Decision::Adopt
+            } else {
+                Decision::Recreate
+            }
+        }
+        Marker::OtherEngine => {
+            if o.others_in_session {
+                Decision::RefuseOtherEngine
+            } else {
+                Decision::Recreate
+            }
+        }
+        Marker::Absent | Marker::Stale => {
+            if o.others_in_session {
+                Decision::RefuseBusy
+            } else {
+                Decision::Recreate
+            }
+        }
+    }
+}
+
+/// Whether a decision removes the container.
+pub fn removes(d: Decision) -> bool {
+    match d {
+        Decision::Recreate => true,
+        Decision::Resume | Decision::Adopt | Decision::RefuseFresh | Decision::RefuseOtherEngine | Decision::RefuseBusy => false,
+    }
+}
+
+/// The mount check after a start.
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+pub enum MountCheck {
+    /// `mountpoint -q /workspace` said yes.
+    Mounted,
+    /// It ran and said no: the mount is really lost.
+    Unmounted,
+    /// It didn't run (the engine failed, the container stopped): this says
+    /// nothing about the mount.
+    ExecFailed,
+}
+
+/// What a resumed start does after its mount check.
+#[cfg_attr(not(charon), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+pub enum AfterResume {
+    Keep,
+    /// The mount is really lost: P1's one exception, even with sessions open.
+    Recreate,
+    /// Keep it, and say the check couldn't run.
+    KeepUnchecked,
+}
+
+pub fn after_resume(m: MountCheck) -> AfterResume {
+    match m {
+        MountCheck::Mounted => AfterResume::Keep,
+        MountCheck::Unmounted => AfterResume::Recreate,
+        MountCheck::ExecFailed => AfterResume::KeepUnchecked,
+    }
+}
+
+/// `mountpoint -q`'s exit code, as a check result: 0 is mounted, 32 is
+/// util-linux's "not a mountpoint", anything else (125–127 from the engine,
+/// 1 for a failure) is a check that didn't run.
+pub fn mount_check(exit_code: i32) -> MountCheck {
+    if exit_code == 0 {
+        MountCheck::Mounted
+    } else if exit_code == 32 {
+        MountCheck::Unmounted
+    } else {
+        MountCheck::ExecFailed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARKERS: [Marker; 4] = [Marker::Absent, Marker::Mine, Marker::OtherEngine, Marker::Stale];
+
+    fn all() -> Vec<Observation> {
+        let mut v = Vec::new();
+        for fresh in [false, true] {
+            for marker in MARKERS {
+                for label_ok in [false, true] {
+                    for others_in_session in [false, true] {
+                        v.push(Observation { fresh, marker, label_ok, others_in_session });
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn nothing_is_removed_while_another_session_is_open() {
+        for o in all() {
+            if o.others_in_session {
+                assert!(!removes(decide(o)), "{o:?} → {:?}", decide(o));
+            }
+        }
+    }
+
+    #[test]
+    fn a_sound_marked_container_is_resumed() {
+        for o in all() {
+            if !o.fresh && o.marker == Marker::Mine && o.label_ok {
+                assert_eq!(decide(o), Decision::Resume, "{o:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_table() {
+        let o = |fresh, marker, label_ok, others_in_session| decide(Observation { fresh, marker, label_ok, others_in_session });
+        assert_eq!(o(true, Marker::Mine, true, true), Decision::RefuseFresh);
+        assert_eq!(o(true, Marker::Mine, true, false), Decision::Recreate);
+        assert_eq!(o(false, Marker::Mine, false, true), Decision::Adopt);
+        assert_eq!(o(false, Marker::Mine, false, false), Decision::Recreate);
+        assert_eq!(o(false, Marker::OtherEngine, true, true), Decision::RefuseOtherEngine);
+        assert_eq!(o(false, Marker::OtherEngine, true, false), Decision::Recreate);
+        assert_eq!(o(false, Marker::Stale, true, true), Decision::RefuseBusy);
+        assert_eq!(o(false, Marker::Absent, false, false), Decision::Recreate);
+    }
+
+    #[test]
+    fn only_a_mount_really_lost_recreates() {
+        assert_eq!(after_resume(mount_check(0)), AfterResume::Keep);
+        assert_eq!(after_resume(mount_check(32)), AfterResume::Recreate);
+        for code in [1, 125, 126, 127, 137, -1] {
+            assert_eq!(after_resume(mount_check(code)), AfterResume::KeepUnchecked, "{code}");
+        }
+    }
+}

@@ -9,7 +9,11 @@ readme = "README.md"
 keywords = ["podman", "docker", "container", "sandbox", "agent"]
 categories = ["development-tools"]
 
+[workspace]
+members = ["crates/urithiru-core"]
+
 [dependencies]
+urithiru-core = { path = "crates/urithiru-core", version = "0.1.0" }
 anyhow = "1"
 serde_json = "1"
 sha2 = "0.10"

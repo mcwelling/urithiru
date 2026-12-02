@@ -150,6 +150,16 @@ When a repo has `.devcontainer/devcontainer.json` (or `.devcontainer.json`), a c
   - `forwardPorts`.
 - **Not supported:** Docker Compose.
 
+## Sessions
+
+Several clients may share one project's container: several Syl sessions, or Syl and Bondsmith. A start holds an exclusive lock beside the marker (`<marker>.lock`), and a client that has started holds a shared session lock (`<marker>.session`) until it's dropped or its process exits. While any other client holds that, a start never removes the container:
+
+- `fresh` is refused with "another session is using …".
+- A client whose definition differs (options, user, image, mounts, environment) uses the container as it is, and says so.
+- A client on the other engine is refused.
+
+The one exception is a mount check that ran and found `/workspace` unmounted. The decisions are in `crates/urithiru-core`, proved in Lean against the design's model; see [docs/ledger.md](docs/ledger.md).
+
 ## How commands run
 
 - Each command gets `URITHIRU_EXEC=<tag>` in its environment. On a timeout or cancel, every process in the container with that tag is killed, including ones that left the command's process group (`setsid`, test harnesses, background servers). Each command also runs under `timeout -s KILL` in the container as a backstop.
