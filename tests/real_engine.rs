@@ -334,3 +334,77 @@ async fn an_agent_adds_protoc_mid_session_over_mcp() {
     let shown = cli(&["env", "show"]);
     assert!(shown["runtimes"]["added_this_session"].to_string().contains("protoc"), "{shown}");
 }
+
+/// Phase 5's check: real compilers' and shells' failures are told apart
+/// from the code's own, with the env_add that fixes each; following the
+/// suggestion makes the build pass.
+#[tokio::test]
+#[ignore]
+async fn env_check_tells_the_environment_from_the_code() {
+    let Some(engine) = engine() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("tls.c"), "#include <openssl/ssl.h>\nint main(void) { return 0; }\n").unwrap();
+    std::fs::write(project.path().join("m.c"), "int main(void) { return 0; }\n").unwrap();
+    let c = Container::new(project.path(), Profile::new("urithiru-test", state.path().join("marker"))).with_engine(engine);
+    let t = Throwaway(c);
+    t.0.start_or_resume(false, &|m| eprintln!("{m}")).unwrap();
+    let c = &t.0;
+    let cancel = CancellationToken::new();
+    let check = |cmd: &'static str| {
+        let c = c.clone();
+        let cancel = cancel.clone();
+        async move {
+            let r = c.env_check(cmd, Duration::from_secs(120), &cancel).await.unwrap();
+            eprintln!("{cmd}: {} {}", r["status"], r["findings"]);
+            r
+        }
+    };
+    let finding = |r: &serde_json::Value| r["findings"][0].clone();
+
+    let r = check("gcc -c tls.c").await;
+    assert_eq!(r["status"], "environment");
+    assert_eq!(finding(&r)["kind"], "missing_header");
+    assert_eq!(finding(&r)["suggestion"]["env_add"]["name"], "libssl-dev");
+
+    let r = check("gcc m.c -lpq -o m").await;
+    assert_eq!((r["status"].as_str(), finding(&r)["kind"].as_str()), (Some("environment"), Some("missing_library")));
+    assert_eq!(finding(&r)["suggestion"]["env_add"]["name"], "libpq-dev");
+
+    let r = check("pkg-config --cflags libpq").await;
+    assert_eq!((r["status"].as_str(), finding(&r)["kind"].as_str()), (Some("environment"), Some("missing_pkgconfig")));
+
+    // Absent, or (if another project put its shim in the shared volume) not
+    // switched on here: either way the environment's, and protoc fixes it.
+    let r = check("protoc --version").await;
+    assert_eq!(r["status"], "environment");
+    assert!(["missing_command", "missing_runtime"].contains(&finding(&r)["kind"].as_str().unwrap()), "{r}");
+    assert_eq!(finding(&r)["suggestion"]["env_add"]["name"], "protoc");
+
+    let r = check("echo 'assertion failed: 2 != 3' >&2; exit 1").await;
+    assert_eq!(r["status"], "code", "{r}");
+    assert_eq!(r["findings"], serde_json::json!([]));
+
+    assert_eq!(check("gcc m.c -o m && ./m").await["status"], "passed");
+
+    // Following the suggestion fixes it.
+    c.env_add("libssl-dev", urithiru::env::AddKind::Package, &|m| eprintln!("{m}")).unwrap();
+    assert_eq!(check("gcc -c tls.c").await["status"], "passed");
+
+    // The CLI's exit code says which: 3 for the environment, 1 for the code.
+    let bin = env!("CARGO_BIN_EXE_urithiru");
+    let cli = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["--project", project.path().to_str().unwrap(), "--prefix", "urithiru-test", "--engine", &engine.to_string()])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // The CLI keeps its own marker, so it starts (resumes) the same container first.
+    assert!(cli(&["start"]).status.success());
+    let out = cli(&["env", "check", "--", "gcc", "m.c", "-lpq"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("urithiru env add libpq-dev --kind package (high)"));
+    assert_eq!(cli(&["env", "check", "--", "sh", "-c", "exit 1"]).status.code(), Some(1));
+}

@@ -20,13 +20,33 @@ urithiru exec -- cargo test         # run a command in it
 urithiru env show                   # image, packages, runtimes, devcontainer
 urithiru env add protoc             # install now; prints the diff that keeps it
 urithiru env add libpq-dev --kind package
+urithiru env check -- cargo build   # environment's fault or the code's? (exit 0/1/3/4)
 urithiru env build                  # build the image only
 urithiru env prune --dry-run        # runtimes no project has used in 90 days
 urithiru stop
-urithiru mcp                        # MCP server (stdio): env_show, env_add
+urithiru mcp                        # MCP server (stdio): env_show, env_check, env_add
 ```
 
 `urithiru mcp` gives any agent, not just Syl, two tools. `env_show` reports what the container has. `env_add` installs a missing tool or Debian package into the running container right away. A tool from mise's registry, such as `protoc`, `jq` or `terraform`, arrives in seconds through the shared runtimes volume, checksummed; anything else goes through apt. It returns a diff to `mise.toml` (tools) or `urithiru.toml` (packages) that would make the change permanent. The project's files aren't touched: the agent shows the diff to its user. Until the diff is applied, a recreated container won't have the addition. A harness such as Bondsmith starts `urithiru mcp --project DIR` next to each agent and passes it in ACP's `session/new` `mcpServers`.
+
+### env check
+
+`urithiru env check -- CMD` runs a build or test command in the container. When it fails, it reads the output for what compilers, linkers, shells, pkg-config and mise print when something isn't installed:
+
+| Finding | Example line | Suggests |
+|---|---|---|
+| `missing_command` | `bash: line 1: protoc: command not found` | `env add protoc` |
+| `missing_header` | `fatal error: openssl/ssl.h: No such file or directory` | `env add libssl-dev --kind package` |
+| `missing_library` | `/usr/bin/ld: cannot find -lpq` | `env add libpq-dev --kind package` |
+| `missing_pkgconfig` | `Package libpq was not found in the pkg-config search path.` | `env add libpq-dev --kind package` |
+| `missing_runtime` | `mise ERROR No version is set for shim: go` | `env add go` |
+| `no_network` | `Could not resolve host: example.com` | none |
+| `out_of_memory` | the container's cgroup counted a kill during the command | none |
+
+- **The verdict:** `passed`, `environment` (something points at the environment), `code` (failed, and nothing does) or `timed_out`. The exit code follows it: 0, 3, 1 or 4.
+- **Suggestions:** a suggestion is `high` confidence when the name comes from Urithiru's table of common commands, headers and libraries, and a `guess` otherwise (`-lfoo` becomes `libfoo-dev`).
+- **Nothing is installed.** An agent, or you, decides whether to run the suggested `env add`.
+- **Over MCP,** the same check is the `env_check` tool.
 
 ### urithiru.toml
 

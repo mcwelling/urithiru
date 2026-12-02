@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
+pub mod check;
 pub mod devcontainer;
 pub mod env;
 pub mod mcp;
