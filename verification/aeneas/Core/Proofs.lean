@@ -82,6 +82,32 @@ theorem mount_check_spec (c : Std.I32) :
     · rename_i h0 h32
       simp [h0, h32]
 
+/-- P10: a command reports the kills counted while it ran and since the
+client's latest start: the count at its end less the later of the count at
+its start and at the client's start, never below 0. The subtraction can't
+underflow. -/
+theorem oom_kills_during_counts_only_while_running (s e b : Std.U64) :
+    oom_kills_during (some s) (some e) (some b) ⦃ r => r.val = e.val - max s.val b.val ⦄ := by
+  unfold oom_kills_during
+  dsimp only
+  split_ifs with hsb <;> simp only [bind_tc_ok, bind_ok] <;> split_ifs with hef
+  · progress as ⟨r, hr⟩
+    scalar_tac
+  · simp only [WP.spec_ok]
+    scalar_tac
+  · progress as ⟨r, hr⟩
+    scalar_tac
+  · simp only [WP.spec_ok]
+    scalar_tac
+
+/-- P10: a count that couldn't be read reports nothing. -/
+theorem oom_kills_during_unknown_is_zero (s e b : Option Std.U64) (h : s = none ∨ e = none ∨ b = none) :
+    oom_kills_during s e b ⦃ r => r = 0#u64 ⦄ := by
+  rcases h with h | h | h <;> subst h <;> unfold oom_kills_during
+  · simp
+  · cases s <;> simp
+  · cases s <;> cases e <;> simp
+
 /-! The axioms each theorem rests on, printed at every build;
 `scripts/verify-aeneas.sh` fails on any beyond `propext`, `Classical.choice`
 and `Quot.sound`. -/
@@ -93,5 +119,7 @@ and `Quot.sound`. -/
 #print axioms after_resume_recreates_only_on_a_lost_mount
 #print axioms mount_check_spec
 #print axioms leave_removes_only_unused
+#print axioms oom_kills_during_counts_only_while_running
+#print axioms oom_kills_during_unknown_is_zero
 
 end Core
