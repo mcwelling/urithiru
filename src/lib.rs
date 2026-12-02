@@ -10,6 +10,9 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
+
+pub mod runtimes;
+pub use runtimes::InstallReport;
 use tokio_util::sync::CancellationToken;
 
 /// Urithiru's base image: Debian trixie-slim, packages from a pinned archive
@@ -228,6 +231,10 @@ pub struct Profile {
     /// An older container name to remove when its `/workspace` is this
     /// project (from before per-project names).
     pub legacy_name: Option<String>,
+    /// Install the runtimes the project declares (`.nvmrc`, `mise.toml`,
+    /// `go.mod`...) into the shared volume and mount it, read-only. On by
+    /// default; only with Urithiru's own base, which carries mise.
+    pub runtimes: bool,
 }
 
 impl Profile {
@@ -245,6 +252,7 @@ impl Profile {
             after_start: Vec::new(),
             marker: marker.into(),
             legacy_name: None,
+            runtimes: true,
         }
     }
 }
@@ -290,6 +298,11 @@ fn project_owner(dir: &Path) -> Option<(u32, u32)> {
     }
 }
 
+/// Urithiru's base image on `arch`.
+pub fn base_tag(arch: &str) -> String {
+    format!("{BASE_REPO}:{}", input_hash(&["base", BASE_CONTAINERFILE, arch]))
+}
+
 /// One image to build: its tag and Containerfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageStep {
@@ -305,7 +318,7 @@ pub fn image_plan(profile: &Profile, arch: &str) -> (String, Vec<ImageStep>) {
     let base = match &profile.base_image {
         Some(img) => img.clone(),
         None => {
-            let tag = format!("{BASE_REPO}:{}", input_hash(&["base", BASE_CONTAINERFILE, arch]));
+            let tag = base_tag(arch);
             steps.push(ImageStep { tag: tag.clone(), containerfile: BASE_CONTAINERFILE.to_string() });
             tag
         }
@@ -842,6 +855,9 @@ impl Container {
         if selinux {
             parts.push("project:z".into());
         }
+        if self.runtimes_enabled() {
+            parts.push(format!("runtimes:{}", runtimes::MISE_VOLUME));
+        }
         parts.extend(p.env.iter().cloned());
         let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
         let user = match self.host_user() {
@@ -849,6 +865,141 @@ impl Container {
             None => "root".into(),
         };
         format!("{};user={user};spec={}", self.options.label(&self.resources()), input_hash(&refs))
+    }
+
+    fn runtimes_enabled(&self) -> bool {
+        self.profile.runtimes && self.profile.base_image.is_none()
+    }
+
+    /// The host-side note of this project's last usage record.
+    fn runtimes_record_path(&self) -> PathBuf {
+        let mut p = self.profile.marker.clone().into_os_string();
+        p.push(".runtimes");
+        PathBuf::from(p)
+    }
+
+    /// The runtimes the project declares, as mise specs, read in its own
+    /// container (offline) plus its `go.mod` on the host.
+    pub fn declared_runtimes(&self) -> Vec<String> {
+        let json = self
+            .exec_sync("mise ls --current --json 2>/dev/null")
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        let go_mod = std::fs::read_to_string(self.project_dir.join("go.mod")).ok();
+        runtimes::project_specs(&json, go_mod.as_deref())
+    }
+
+    /// Install what the project declares and the shared volume lacks, and
+    /// keep the project's usage record fresh. Problems are reported through
+    /// `progress`, not returned: the container works without them.
+    pub fn sync_runtimes(&self, progress: &dyn Fn(&str)) -> Option<InstallReport> {
+        self.apply_go_mod();
+        let specs = self.declared_runtimes();
+        if specs.is_empty() {
+            return None;
+        }
+        let check = format!("bash -c {} check {}", shell_quote(runtimes::CHECK_SCRIPT), specs.iter().map(|s| shell_quote(s)).collect::<Vec<_>>().join(" "));
+        let missing = match self.exec_sync(&check) {
+            Ok(out) => runtimes::parse_missing(&out.stdout),
+            Err(_) => specs.clone(),
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let record = std::fs::read_to_string(self.runtimes_record_path()).ok();
+        if !runtimes::needs_installer(&specs, &missing, record.as_deref(), now) {
+            return None;
+        }
+        let offline = self.options.network.as_deref() == Some("none");
+        if offline && !missing.is_empty() {
+            progress(&format!(
+                "The project declares {} but the network is off, so they can't be installed.",
+                missing.join(", ")
+            ));
+            return None;
+        }
+        if !missing.is_empty() {
+            progress(&format!("Installing {} (shared by every project)...", missing.join(", ")));
+        }
+        let out = match self.run_installer(&specs, offline) {
+            Ok(out) => out,
+            Err(e) => {
+                progress(&format!("Installing runtimes failed: {e}"));
+                return None;
+            }
+        };
+        let report = runtimes::parse_install(&out);
+        for (spec, why) in &report.skipped {
+            progress(&format!("Not installing {spec}: {why}."));
+        }
+        for (spec, why) in &report.failed {
+            progress(&format!("Installing {spec} failed: {why}"));
+        }
+        if report.failed.is_empty() {
+            let _ = std::fs::write(self.runtimes_record_path(), runtimes::record(&specs, now));
+        }
+        Some(report)
+    }
+
+    /// mise doesn't read `go.mod`, so its Go version goes into mise's
+    /// system config, the lowest layer: a project's own `mise.toml` or
+    /// `.go-version` still wins. Rewritten (or removed) on every start.
+    fn apply_go_mod(&self) {
+        let go_mod = std::fs::read_to_string(self.project_dir.join("go.mod")).ok();
+        let script = runtimes::system_config_script(go_mod.as_deref().and_then(runtimes::go_mod_version).as_deref());
+        let _ = self.cmd().args(["exec", "--user", "0", &self.name, "/bin/sh", "-c", &script]).output();
+    }
+
+    /// Run the installer container with `specs`. It mounts the volume
+    /// read-write, never the project, and runs as root.
+    fn run_installer(&self, specs: &[String], offline: bool) -> anyhow::Result<String> {
+        let base = self.installer_image()?;
+        let mut cmd = self.cmd();
+        cmd.args(["run", "--rm", "--user", "0", "--workdir", "/"])
+            .args(["-v", &format!("{}:{}", runtimes::MISE_VOLUME, runtimes::MISE_DIR)])
+            .args(["-e", "MISE_OFFLINE=0", "-e", "MISE_TRUSTED_CONFIG_PATHS=", "-e", "MISE_YES=1"])
+            .args(["-e", &format!("URITHIRU_PROJECT={}", self.name)]);
+        if offline {
+            cmd.arg("--network=none");
+        }
+        cmd.args([&base, "bash", "-c", runtimes::INSTALL_SCRIPT, "installer"]).args(specs);
+        let out = cmd.stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Urithiru's base image, which the installer runs from, built if its
+    /// tag is gone.
+    fn installer_image(&self) -> anyhow::Result<String> {
+        let arch = self.arch();
+        let tag = base_tag(&arch);
+        if !self.image_exists(&tag) {
+            self.build_one(&ImageStep { tag: tag.clone(), containerfile: BASE_CONTAINERFILE.to_string() })?;
+        }
+        Ok(tag)
+    }
+
+    /// Remove runtimes no project has used in [`runtimes::USAGE_DAYS`] days.
+    /// With `dry_run`, only report them. Returns the install directories
+    /// removed (or that would be).
+    pub fn prune_runtimes(&self, dry_run: bool) -> anyhow::Result<Vec<String>> {
+        let base = self.installer_image()?;
+        let out = self
+            .cmd()
+            .args(["run", "--rm", "--user", "0", "--network=none", "--workdir", "/"])
+            .args(["-v", &format!("{}:{}", runtimes::MISE_VOLUME, runtimes::MISE_DIR)])
+            .args(["-e", &format!("DAYS={}", runtimes::USAGE_DAYS), "-e", &format!("DRY={}", u8::from(dry_run))])
+            .args([&base, "bash", "-c", runtimes::PRUNE_SCRIPT])
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!("pruning runtimes failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("remove "))
+            .map(str::to_string)
+            .collect())
     }
 
     /// As root, ready the host user's account in a started container.
@@ -1061,6 +1212,10 @@ impl Container {
             self.cold_start(progress)?;
         }
 
+        if self.runtimes_enabled() {
+            self.sync_runtimes(progress);
+        }
+
         // Kills from before this start aren't any command's.
         self.oom_seen.store(self.read_oom_kills().unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
         self.write_marker()
@@ -1148,6 +1303,9 @@ impl Container {
         args.extend(["-v".into(), Mount::read_write(&self.project_dir, WORKDIR).relabel(Relabel::Shared).arg(selinux)]);
         for m in &p.mounts {
             args.extend(["-v".into(), m.arg(selinux)]);
+        }
+        if self.runtimes_enabled() {
+            args.extend(["-v".into(), format!("{}:{}:ro", runtimes::MISE_VOLUME, runtimes::MISE_DIR)]);
         }
         args.extend(self.options.cpus.as_ref().map(|c| format!("--cpus={c}")));
         args.extend(self.options.network.as_ref().map(|n| format!("--network={n}")));
@@ -1536,6 +1694,9 @@ case "$*" in
   "info --format {{{{.Host.Arch}}}}") echo "arm64" ;;
   "image inspect "*) [ -f '{dir}/no-images' ] && exit 1 ;;
   "build "*) cat "$5" >> '{log}' ;;
+  "exec "*"mise ls --current --json"*) [ -f '{dir}/mise.json' ] && cat '{dir}/mise.json' ;;
+  "exec "*"check "*) [ -f '{dir}/check.out' ] && cat '{dir}/check.out' ;;
+  "run --rm --user 0 "*) [ -f '{dir}/installer.out' ] && cat '{dir}/installer.out' ;;
 esac
 exit 0
 "#,
@@ -1933,5 +2094,68 @@ exit 0
                 .container_label("img:1")
         };
         assert_ne!(plain(true), plain(false), "the project's own relabel counts too");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_installs_missing_runtimes_without_showing_the_project_to_the_installer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        std::fs::write(dir.path().join("mise.json"), r#"{"node": [{"requested_version": "20", "installed": false}]}"#).unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module x\n\ngo 1.22\n").unwrap();
+        std::fs::write(dir.path().join("check.out"), "miss go@1.22\nmiss node@20\n").unwrap();
+        std::fs::write(dir.path().join("installer.out"), "installed go@1.22\ninstalled node@20\n").unwrap();
+        let c = Container::new(dir.path(), Profile::new("demo", dir.path().join("marker"))).with_podman(&bin);
+        let msgs = std::cell::RefCell::new(Vec::new());
+        c.start_or_resume(false, &|m| msgs.borrow_mut().push(m.to_string())).unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let run = calls.lines().find(|l| l.starts_with("run -d ")).unwrap();
+        assert!(run.contains("urithiru-mise:/opt/mise:ro"), "{run}");
+        let installer = calls.lines().find(|l| l.starts_with("run --rm --user 0 ")).expect("installer ran");
+        assert!(installer.contains("urithiru-mise:/opt/mise ") && !installer.contains("/opt/mise:ro"), "{installer}");
+        // The script spans lines; the specs are its last arguments.
+        assert!(calls.contains("rm -f \"$used\" installer go@1.22 node@20\n"), "{calls}");
+        assert!(!installer.contains(&dir.path().display().to_string()), "the installer never mounts the project: {installer}");
+        assert!(msgs.borrow().iter().any(|m| m.contains("Installing go@1.22, node@20")), "{:?}", msgs.borrow());
+        // The usage record is kept on the host, beside the marker.
+        let record = std::fs::read_to_string(dir.path().join("marker.runtimes")).unwrap();
+        assert!(record.ends_with("go@1.22\nnode@20\n"), "{record}");
+
+        // Next start: everything present and the record fresh, so no installer.
+        std::fs::write(dir.path().join("check.out"), "have go@1.22\nhave node@20\n").unwrap();
+        std::fs::write(&log, "").unwrap();
+        c.sync_runtimes(&|_| {});
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("run --rm --user 0 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtimes_are_off_for_a_callers_own_base_and_when_switched_off() {
+        let mut own = Profile::new("demo", "/m");
+        own.base_image = Some("example/img:1".into());
+        let mut off = Profile::new("demo", "/m");
+        off.runtimes = false;
+        for p in [own, off] {
+            let c = Container::new(Path::new("/nonexistent/proj"), p)
+                .with_engine_binary(Engine::Podman, "/nonexistent")
+                .with_options(ContainerOptions { run_as: RunAs::Root, ..Default::default() });
+            assert!(!c.run_args("img:1").iter().any(|a| a.contains("urithiru-mise")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_the_network_off_missing_runtimes_are_reported_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        std::fs::write(dir.path().join("mise.json"), r#"{"node": [{"requested_version": "20"}]}"#).unwrap();
+        std::fs::write(dir.path().join("check.out"), "miss node@20\n").unwrap();
+        let c = Container::new(dir.path(), Profile::new("demo", dir.path().join("marker")))
+            .with_podman(&bin)
+            .with_options(ContainerOptions { network: Some("none".into()), ..Default::default() });
+        let msgs = std::cell::RefCell::new(Vec::new());
+        assert!(c.sync_runtimes(&|m| msgs.borrow_mut().push(m.to_string())).is_none());
+        assert!(msgs.borrow().iter().any(|m| m.contains("node@20") && m.contains("network is off")), "{:?}", msgs.borrow());
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("run --rm --user 0 "));
     }
 }

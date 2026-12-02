@@ -83,7 +83,7 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 1 · done when this lands</div>
+<div class="label">Phase 1 · done</div>
 <h3>A reproducible base</h3>
 <p>Decided while building it: the base is <code>debian:trixie-slim</code> (current stable) rather than bookworm; apt packages come from a pinned snapshot of the Debian archive; and a caller's tool layer stays a shell script, which becomes one <code>RUN</code> step. The first PR has the base, hash-tagged builds, CI on both architectures and engines, and a <code>--fresh</code> that no longer removes other projects' containers. Running as the host's uid came in a second PR: <code>RunAs::Auto</code> runs commands as the project's owner on rootful Docker on Linux, and a container is recreated when its image, mounts, environment or user change. CI on both architectures and engines met the done condition.</p>
 <ul>
@@ -96,13 +96,21 @@ tr:last-child td { border-bottom: none; }
 </div>
 
 <div class="phase">
-<div class="label">Phase 2</div>
+<div class="label">Phase 2 · in progress</div>
 <h3>Runtimes through mise</h3>
+<p>Decided while building it:</p>
+<ul>
+  <li>mise reads the project offline in the project's own container. The installer gets only specs, never the project's files.</li>
+  <li>The installer allows mise's core tools and the aqua registry only.</li>
+  <li>Missing runtimes are installed at start.</li>
+  <li>Rust stays with rustup, because mise would install it outside the volume.</li>
+  <li>This mise doesn't read <code>go.mod</code>, so Urithiru does.</li>
+</ul>
 <ul>
   <li>Read the project's version files and resolve them into a list of tools and versions, with <code>urithiru env show</code> to print it.</li>
   <li>An installer container that mounts the shared <code>urithiru-mise</code> volume read-write and runs <code>mise install</code>. Agent containers mount the same volume read-only, with mise's shims on <code>PATH</code>.</li>
   <li><code>urithiru env prune</code> removes versions no known project uses.</li>
-  <li>Check whether mise's lockfile can pin exact patch versions, so <code>node = "20"</code> resolves to the same release on every machine.</li>
+  <li>Check whether mise's lockfile can pin exact patch versions, so <code>node = "20"</code> resolves to the same release on every machine. <em>Found: <code>mise lock</code> with <code>mise install --locked</code> does this, with checksums. Because the installer never sees the project, using a project's <code>mise.lock</code> means passing its pins as specs, which is follow-up work.</em></li>
 </ul>
 <p class="done-when">Done when a Node, a Python and a Go project each get their declared versions with no image rebuild, and a second project asking for the same Node version downloads nothing.</p>
 </div>
