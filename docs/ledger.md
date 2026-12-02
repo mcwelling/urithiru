@@ -1,6 +1,6 @@
 # Coverage ledger: Urithiru's container lifecycle
 
-What is proved, what is only tested, and what is assumed, per property of [`spec.md`](spec.md) (revision 3). Measured against the previous bar (unit tests and a few real-engine tests), not against perfection: this is not a claim that the lifecycle is bug-free.
+What is proved, what is only tested, and what is assumed, per property of [`spec.md`](spec.md) (revision 4). Measured against the previous bar (unit tests and a few real-engine tests), not against perfection: this is not a claim that the lifecycle is bug-free.
 
 As of 2026-12-02, on the `lifecycle-fix` branch.
 
