@@ -22,6 +22,10 @@ Commands:
                          Run a command in it (one argument is a shell string)
   env show               What the container has: image, packages, runtimes
   env build              Build the project's image without starting anything
+  env check [--timeout S] -- CMD...
+                         Run a build or test command and say whether a failure
+                         is the environment's or the code's (exit 0 passed,
+                         1 code, 3 environment, 4 timed out)
   env add NAME [--kind auto|tool|package]
                          Install a tool or Debian package now; prints the
                          spec change (diff) that would keep it
@@ -149,6 +153,7 @@ fn run(a: Args) -> Result<ExitCode, String> {
             emit(a.json, &json!({"container": c.name(), "running": false}), &format!("{} stopped", c.name()));
         }
         ["exec", rest @ ..] => return exec(&c, rest, a.json),
+        ["env", "check", rest @ ..] => return check(&c, rest, a.json),
         ["env", "show"] => {
             let v = c.env_show();
             emit(a.json, &v, &serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -189,6 +194,54 @@ fn run(a: Args) -> Result<ExitCode, String> {
         _ => return Err(format!("unknown command: {}\n\n{USAGE}", a.command.join(" "))),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn check(c: &Container, rest: &[&str], json: bool) -> Result<ExitCode, String> {
+    let (timeout, rest) = match rest {
+        ["--timeout", s, rest @ ..] => (s.parse::<u64>().map_err(|_| format!("--timeout {s}: not a number of seconds"))?, rest),
+        _ => (600, rest),
+    };
+    let rest = rest.strip_prefix(&["--"]).unwrap_or(rest);
+    let script = match rest {
+        [] => return Err("env check needs a command".into()),
+        [one] => one.to_string(),
+        many => many.iter().map(|a| urithiru::shell_quote(a)).collect::<Vec<_>>().join(" "),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let r = rt
+        .block_on(c.env_check(&script, Duration::from_secs(timeout), &CancellationToken::new()))
+        .map_err(|e| e.to_string())?;
+    let status = r["status"].as_str().unwrap_or("").to_string();
+    if json {
+        println!("{r}");
+    } else {
+        let mut out = status.clone();
+        if let Some(code) = r["exit_code"].as_i64() {
+            out.push_str(&format!(" (exit {code})"));
+        }
+        for f in r["findings"].as_array().into_iter().flatten() {
+            out.push_str(&format!("\n  {}: {}", f["kind"].as_str().unwrap_or(""), f["what"].as_str().unwrap_or("")));
+            if let Some(s) = f["suggestion"].as_object() {
+                out.push_str(&format!(
+                    "  → urithiru env add {} --kind {} ({})",
+                    s["env_add"]["name"].as_str().unwrap_or(""),
+                    s["env_add"]["kind"].as_str().unwrap_or("auto"),
+                    s["confidence"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        if let Some(note) = r["note"].as_str() {
+            out.push_str(&format!("\n  {note}"));
+        }
+        println!("{out}");
+    }
+    Ok(ExitCode::from(match status.as_str() {
+        "passed" => 0,
+        "code" => 1,
+        "environment" => 3,
+        "timed_out" => 4,
+        _ => 2,
+    }))
 }
 
 fn exec(c: &Container, rest: &[&str], json: bool) -> Result<ExitCode, String> {
