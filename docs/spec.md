@@ -12,7 +12,7 @@ Revision 2 changes, after review:
 - **New assumptions:** A14–A16.
 - **New:** section 1.5, the gaps that are recorded but not promised.
 
-Scope: `src/lib.rs` at `2d881db`:
+Scope: `src/lib.rs` at `40d9cb2` (section 3 was refreshed to it on 2026-12-02; sections 1 and 2 are as signed):
 - the lifecycle: `start_or_resume`, `ensure`, `remove`, the marker file and the options label;
 - command execution and cleanup: `exec`, `exec_argv`, `kill_tagged`;
 - out-of-memory reporting: `new_oom_kills`.
@@ -154,12 +154,14 @@ When `exec` or `exec_argv` returns normally, with any exit code, Urithiru signal
 
 **Without timing assumptions:** P1–P6, P10, P11 and P12 need no clock, so their failures are protocol bugs, not slow machines. P7, P9 and P13 are the timing-dependent properties. P13 is timing-dependent only in its test: it promises that nothing is sent.
 
-## 3. Protocol (current behaviour, `2d881db`)
+## 3. Protocol (current behaviour, `40d9cb2`)
+
+Refreshed after Urithiru's roadmap Phases 1–5. The lifecycle skeleton is unchanged from `2d881db`, so the model's findings still apply; what changed is noted in **bold**.
 
 The engine holds, for each name, either nothing or a container with:
 - an `id`;
 - a running or stopped flag;
-- an options `label`;
+- a `label`: **now not only the options but a hash of everything the container was created with (image, mounts, environment, user, main process, devcontainer fingerprint, runtimes volume)**;
 - a mounted or unmounted flag for `/workspace`;
 - the image it was created from.
 
@@ -169,23 +171,23 @@ The marker is a host file holding an id. It does not yet record the engine. Each
 
 1. `saved ← fresh ? none : read(marker)`
 2. If `saved` is set: `live ← inspect(name).id`. A failed inspect gives none.
-3. If `saved = live`, decide whether the options changed: `changed ← inspect(name).label ≠ my_label`. An empty label means the default from before labels existed. A failed inspect means unchanged.
-4. **Resume** when `saved = live` and the options are unchanged:
+3. If `saved = live`, decide whether the container changed: `changed ← inspect(name).label ≠ my_label`. An empty label means the default from before labels existed. A failed inspect means unchanged. **Since the label covers the whole definition, two clients of a project with different profiles (not just options) disagree here.**
+4. **Resume** when `saved = live` and nothing changed:
    1. `start(name)`, ignoring errors;
-   2. the after-start commands;
-   3. `mounted ← exec(name, mountpoint -q /workspace) succeeded`. **A failed exec counts as unmounted.** If not mounted: `rm -f(name)`, then a cold start.
+   2. **as root, the host user's account (in host-user mode)**; the after-start commands; **the devcontainer's `postStartCommand`**;
+   3. `mounted ← exec(name, mountpoint -q /workspace) succeeded`. **A failed exec still counts as unmounted.** If not mounted: `rm -f(name)`, then a cold start.
 5. **Otherwise:**
    1. `remove_legacy`;
-   2. `rm -f(name)`, plus `rmi -f(baked)` if `fresh`. **On Podman, `rmi -f` first removes every container, of any project, created from `baked`.**
+   2. `rm -f(name)`, plus, if `fresh`, **`rmi(image)` without `-f`, which fails while any container uses the image. (Before, `rmi -f` on Podman first removed every container, of any project, built from it: P11 was broken. The code now meets P11; the model doesn't check it yet.)**
    3. a cold start.
-6. `oom_seen ← read_oom_kills()`.
-7. `write(marker, inspect(name).id)`. This is the first marker write since step 1, so the time from step 5's `run` to here includes setup.
+6. **`sync_runtimes`: write the `go.mod` version into mise's system config; read the declared runtimes in the container; run the installer container for any missing (a separate container, mounting the shared runtimes volume read-write; it can take minutes).**
+7. `oom_seen ← read_oom_kills()`.
+8. `write(marker, inspect(name).id)`, **still with `std::fs::write`, which truncates first**. This is the first marker write since step 1, so the time from step 5's `run` to here **now includes image builds (cold start) and runtime installs (step 6)**: the window in which another client's start sees a stale marker is longer than before.
 
 **Cold start:**
-1. `has_bake ← image_exists(baked)`.
-2. `run -d --name name …(image)`. Per A1, this fails if the name is taken.
-3. The after-start commands.
-4. If setup is needed, run it (possibly minutes) and then `commit(name, baked)`.
+1. **Build whatever image is missing: Urithiru's base, the profile's setup layer, its packages layer, or a devcontainer's Dockerfile and Features (possibly minutes). An `image_override` builds nothing.**
+2. `run -d --name name … image` **with an inert `sh` main process (no shell startup files) and the full label**. Per A1, this fails if the name is taken.
+3. **As root, the host user's account; then** the after-start commands; **then the devcontainer's create and start commands.**
 
 **`ensure`:** if `alive()`, return. Otherwise take the lock, check `alive()` again, and run steps 1–7 with `fresh = false`.
 
