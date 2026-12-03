@@ -80,7 +80,7 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 - **Not modelled:** P11's two projects and a shared image; full engine restarts (lost mounts are modelled); P3, P5, P6.
 - **P8 without python3.** In an image with no python3 3.9+, PID reuse is narrowed, not ruled out (A10).
 - **P7's bound under a fork storm.** A command that forks faster than the cleanup kills could keep it scanning; passes stop at 1,000 and the caller stops waiting after 10 s. The process simulation planned in the spec isn't built.
-- **Not in CI:** the Veil, Aeneas and refinement gates need the correctness toolchain; they run locally (`scripts/check-veil.sh`, `scripts/verify-aeneas.sh`, `scripts/verify-refinement.sh`).
+- **Not in CI:** the Veil, Aeneas and refinement gates take about 30 minutes together, too slow for every PR; they run locally with the correctness toolchain (`scripts/verify-aeneas.sh`, `scripts/check-veil.sh`, `scripts/verify-refinement.sh`). The scripts also run on Linux, using the Aeneas release for the pinned rev, which bundles its Charon.
 
 ## Trusted base
 
