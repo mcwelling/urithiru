@@ -80,7 +80,7 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 - **Not modelled:** P11's two projects and a shared image; full engine restarts (lost mounts are modelled); P3, P5, P6.
 - **P8 without python3.** In an image with no python3 3.9+, PID reuse is narrowed, not ruled out (A10).
 - **P7's bound under a fork storm.** A command that forks faster than the cleanup kills could keep it scanning; passes stop at 1,000 and the caller stops waiting after 10 s. The process simulation planned in the spec isn't built.
-- **Not in CI:** the Veil, Aeneas and refinement gates take about 30 minutes together, too slow for every PR; they run locally with the correctness toolchain (`scripts/verify-aeneas.sh`, `scripts/check-veil.sh`, `scripts/verify-refinement.sh`). The scripts also run on Linux, using the Aeneas release for the pinned rev, which bundles its Charon.
+- **Not in CI:** the Aeneas, Veil and refinement gates take about 30 minutes together, too slow for every PR. They run locally (`scripts/verify-aeneas.sh`, `scripts/check-veil.sh`, `scripts/verify-refinement.sh`), either with the correctness toolchain installed or, with only Podman or Docker, in a container holding the pinned toolchain (`scripts/proofs-in-container.sh`, built from `verification/toolchain/Containerfile`). The container's first run builds Veil from source and takes over an hour; later runs reuse its volumes. In the container the Veil modules are checked one at a time, since all three at once need more than 7 GB.
 
 ## Trusted base
 

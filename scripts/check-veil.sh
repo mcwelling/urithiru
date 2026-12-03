@@ -12,7 +12,13 @@ LOG=$ROOT/target/veil.log; mkdir -p ${LOG:h}
 # Current: the code as it was (findings). Protocol: the fixed design, its
 # optional fixes, and its invariants for any number of clients. Mutants:
 # one fix off each, each must break its property.
-lake build Model.Current Model.Protocol Model.Mutants > $LOG 2>&1
+# VEIL_ONE_AT_A_TIME=1 checks the three modules one after another, for
+# machines that can't hold all three at once (proofs-in-container.sh sets it).
+if [[ -n ${VEIL_ONE_AT_A_TIME:-} ]]; then
+  : > $LOG; for m in Model.Current Model.Protocol Model.Mutants; do lake build $m >> $LOG 2>&1; done
+else
+  lake build Model.Current Model.Protocol Model.Mutants > $LOG 2>&1
+fi
 python3 $ROOT/scripts/veil_expect.py $LOG Model/Current.lean Model/Protocol.lean Model/Mutants.lean || exit 1
 # The invariants must be proved (a failure shows as ❌ under #check_invariants).
 # (Invariant results read "name ... ❌"; the mutants' expected "❌ Violation" lines don't.)
