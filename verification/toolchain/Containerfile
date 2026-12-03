@@ -1,0 +1,49 @@
+# The correctness toolchain the proof gates need, pinned: Rust (stable for
+# the crate, Charon's nightly for the extraction), Charon and Aeneas (the
+# release built from the rev verification/aeneas/lakefile.toml pins, which
+# bundles the Charon that rev pins), elan and Lean. Mathlib, Veil and the
+# other Lean packages aren't baked in; scripts/proofs-in-container.sh keeps
+# them in volumes. Bump AENEAS_RELEASE together with the Aeneas pin.
+FROM docker.io/library/rust:1.95.0-bookworm
+
+ARG AENEAS_RELEASE=nightly-2026.11.09-5a392f4
+ARG CHARON_RUST=nightly-2026-09-17
+ARG ELAN_VERSION=v4.4.0
+ARG LEAN=leanprover/lean4:v4.35.0
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends zsh python3 git curl ca-certificates libgmp10 \
+ && rm -rf /var/lib/apt/lists/* \
+ && git config --system --add safe.directory '*'
+
+RUN rustup component add clippy \
+ && rustup toolchain install $CHARON_RUST --profile minimal --component rustc-dev,llvm-tools,rust-src,miri
+
+ENV CORRECTNESS_TOOLCHAIN=/root/.local/share/correctness-toolchain
+RUN set -eu; a=$(uname -m); \
+    case $a in \
+      x86_64)  aeneas=54982f0f6bb8ec7080ef9d2a23932aebe6e3c032f32015963bbccc43103f723a; elan=0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2 ;; \
+      aarch64) aeneas=b062d39662ada16ad077429a10aab7bf52d486c312bd3befa5e28fbb2378e641; elan=45cde3006f82f98804c94cf2ca4949d117060a5f3cc8afa62f523759947ee21f ;; \
+      *) echo "no Aeneas release for $a"; exit 1 ;; \
+    esac; \
+    mkdir -p $CORRECTNESS_TOOLCHAIN/aeneas; cd /tmp; \
+    curl -fsSLo aeneas.tar.gz https://github.com/AeneasVerif/aeneas/releases/download/$AENEAS_RELEASE/aeneas-linux-$a.tar.gz; \
+    echo "$aeneas  aeneas.tar.gz" | sha256sum -c -; \
+    tar xzf aeneas.tar.gz -C $CORRECTNESS_TOOLCHAIN/aeneas; \
+    curl -fsSLo elan.tar.gz https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-$a-unknown-linux-gnu.tar.gz; \
+    echo "$elan  elan.tar.gz" | sha256sum -c -; \
+    tar xzf elan.tar.gz; ./elan-init -y --no-modify-path --default-toolchain $LEAN; \
+    rm -f aeneas.tar.gz elan.tar.gz elan-init
+
+# What the gate scripts source.
+RUN cat > $CORRECTNESS_TOOLCHAIN/env.sh <<'SH'
+export CORRECTNESS_TOOLCHAIN=/root/.local/share/correctness-toolchain
+export CHARON=$CORRECTNESS_TOOLCHAIN/aeneas/charon
+export AENEAS=$CORRECTNESS_TOOLCHAIN/aeneas/aeneas
+export VEIL_HOME=$CORRECTNESS_TOOLCHAIN/veil
+export LD_LIBRARY_PATH=$CORRECTNESS_TOOLCHAIN/aeneas/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+case ":$PATH:" in *":$HOME/.elan/bin:"*) ;; *) export PATH="$HOME/.elan/bin:$PATH";; esac
+SH
+RUN . $CORRECTNESS_TOOLCHAIN/env.sh && $CHARON version && lean --version
+
+WORKDIR /src
