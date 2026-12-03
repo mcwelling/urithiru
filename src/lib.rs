@@ -126,12 +126,17 @@ fn in_container_limit(timeout: Duration) -> String {
 }
 
 /// Container name for a project: `<prefix>-<hash>`, where the hash is the
-/// first 10 hex characters of SHA-256 of the project path. Each project gets
-/// its own container.
+/// first 10 hex characters of SHA-256 of the project path's bytes (P6).
+/// Each project gets its own container. The bytes are the path's own, not
+/// a UTF-8 rendering of them, so two paths that aren't valid UTF-8 can't
+/// collapse to one name.
 pub fn name_for(prefix: &str, project_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(project_dir.to_string_lossy().as_bytes());
-    format!("{prefix}-{}", &hex::encode(digest)[..10])
+    use std::os::unix::ffi::OsStrExt;
+    let digest = Sha256::digest(project_dir.as_os_str().as_bytes());
+    let first: [u8; 5] = [digest[0], digest[1], digest[2], digest[3], digest[4]];
+    let hash: String = urithiru_core::hex10(&first).iter().map(|&b| b as char).collect();
+    format!("{prefix}-{hash}")
 }
 
 /// A host path mounted into the container.
@@ -1770,11 +1775,12 @@ impl Container {
         else {
             return;
         };
-        if !out.status.success() {
-            return;
-        }
-        let source = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !source.is_empty() && Path::new(&source) == self.project_dir {
+        use std::os::unix::ffi::OsStrExt;
+        // The template prints the source and a newline; nothing else is
+        // trimmed, so a path ending in a space stays itself.
+        let source = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        let source = source.strip_suffix(b"\r").unwrap_or(source);
+        if urithiru_core::legacy_removes(out.status.success(), source, self.project_dir.as_os_str().as_bytes()) {
             let _ = self.cmd().args(["rm", "-f", legacy]).output();
         }
     }
@@ -2251,6 +2257,7 @@ case "$*" in
   "info --format {{{{.Host.MemTotal}}}} {{{{.Host.CPUs}}}}") echo "4294967296 2" ;;
   "info --format {{{{.SecurityOptions}}}}") echo "[name=seccomp,profile=builtin]" ;;
   "inspect --format {{{{.Id}}}} "*) echo "abc123" ;;
+  "inspect --format {{{{range .Mounts}}}}"*) [ -f '{dir}/legacy.src' ] && cat '{dir}/legacy.src' ;;
   "stats --no-stream --format {{{{json .}}}} "*) echo '{{"CPUPerc":"1.00%","MemUsage":"10MiB / 6GiB"}}' ;;
   "info --format {{{{.Architecture}}}}") echo "aarch64" ;;
   "info --format {{{{.Host.Arch}}}}") echo "arm64" ;;
@@ -2559,6 +2566,20 @@ exit 0
         assert_eq!(name_for("demo", Path::new("/a")).len(), "demo-".len() + 10);
     }
 
+    /// P6: the name is the prefix and the first 10 hex digits of SHA-256 of
+    /// the path's bytes (unchanged for UTF-8 paths), and paths that aren't
+    /// UTF-8 don't collapse to one name.
+    #[test]
+    fn names_hash_the_paths_bytes() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::ffi::OsStrExt;
+        let expected = format!("demo-{}", &hex::encode(Sha256::digest(b"/home/me/proj"))[..10]);
+        assert_eq!(name_for("demo", Path::new("/home/me/proj")), expected);
+        let a = Path::new(std::ffi::OsStr::from_bytes(b"/p/\xff"));
+        let b = Path::new(std::ffi::OsStr::from_bytes(b"/p/\xfe"));
+        assert_ne!(name_for("demo", a), name_for("demo", b), "both render as /p/\u{fffd}");
+    }
+
     #[test]
     fn run_args_mount_the_project_then_the_profiles_mounts() {
         let mut p = Profile::new("demo", "/tmp/marker");
@@ -2637,6 +2658,33 @@ exit 0
         assert_eq!(normalize_arch("x86_64"), "amd64");
         assert_eq!(normalize_arch("amd64"), "amd64");
         assert_eq!(normalize_arch("riscv64"), "riscv64");
+    }
+
+    /// P5: the legacy container is removed only when its /workspace source
+    /// is this project's path, byte for byte.
+    #[cfg(unix)]
+    #[test]
+    fn the_legacy_container_is_removed_only_when_it_is_this_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        let mut p = Profile::new("demo", dir.path().join("marker"));
+        p.legacy_name = Some("old-demo".into());
+        let c = Container::new(dir.path(), p).with_engine_binary(Engine::Docker, &bin);
+        let here = c.project_dir.to_str().unwrap().to_string();
+        let src = dir.path().join("legacy.src");
+        for (source, removed) in [
+            (format!("{here}\n"), true),
+            (here.clone(), true),
+            (format!("{here}/other\n"), false),
+            (format!("{here} \n"), false),
+            ("\n".to_string(), false),
+        ] {
+            std::fs::write(&src, &source).unwrap();
+            let _ = std::fs::remove_file(&log);
+            c.remove_legacy();
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(calls.contains("rm -f old-demo"), removed, "source {source:?}: {calls}");
+        }
     }
 
     #[cfg(unix)]

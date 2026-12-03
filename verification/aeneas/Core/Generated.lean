@@ -20,6 +20,16 @@ set_option maxRecDepth 2048
 
 namespace Core
 
+/-- Trait implementation: [core::slice::cmp::{impl core::cmp::PartialEq<[U]> for [T]}]
+    Source: '/rustc/library/core/src/slice/cmp.rs', lines 14:0-16:28
+    Name pattern: [core::cmp::PartialEq<[@T], [@U]>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<[@T], [@U]>"]
+def Slice.Insts.CoreCmpPartialEqSlice {T : Type _} {U : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T U) : core.cmp.PartialEq (Slice T)
+  (Slice U) := {
+  eq := core.slice.cmp.PartialEqSlice.eq cmpPartialEqInst
+}
+
 /-- [urithiru_core::Marker]
     Source: 'crates/urithiru-core/src/lib.rs', lines 16:0-25:1
     Visibility: public -/
@@ -265,5 +275,59 @@ def oom_kills_during
         if e > «from»
         then e - «from»
         else ok 0#u64
+
+/-- [urithiru_core::hex_digit]:
+    Source: 'crates/urithiru-core/src/lib.rs', lines 186:0-188:1 -/
+def hex_digit (n : Std.U8) : Result Std.U8 := do
+  if n < 10#u8
+  then 48#u8 + n
+  else let i ← n - 10#u8
+       97#u8 + i
+
+/-- [urithiru_core::hex10]:
+    Source: 'crates/urithiru-core/src/lib.rs', lines 194:0-202:1
+    Visibility: public -/
+def hex10 (d : Array Std.U8 5#usize) : Result (Array Std.U8 10#usize) := do
+  let i ← Array.index_usize d 0#usize
+  let i1 ← i >>> 4#i32
+  let i2 ← hex_digit i1
+  let i3 ← lift (i &&& 15#u8)
+  let i4 ← hex_digit i3
+  let i5 ← Array.index_usize d 1#usize
+  let i6 ← i5 >>> 4#i32
+  let i7 ← hex_digit i6
+  let i8 ← lift (i5 &&& 15#u8)
+  let i9 ← hex_digit i8
+  let i10 ← Array.index_usize d 2#usize
+  let i11 ← i10 >>> 4#i32
+  let i12 ← hex_digit i11
+  let i13 ← lift (i10 &&& 15#u8)
+  let i14 ← hex_digit i13
+  let i15 ← Array.index_usize d 3#usize
+  let i16 ← i15 >>> 4#i32
+  let i17 ← hex_digit i16
+  let i18 ← lift (i15 &&& 15#u8)
+  let i19 ← hex_digit i18
+  let i20 ← Array.index_usize d 4#usize
+  let i21 ← i20 >>> 4#i32
+  let i22 ← hex_digit i21
+  let i23 ← lift (i20 &&& 15#u8)
+  let i24 ← hex_digit i23
+  ok (Array.make 10#usize [ i2, i4, i7, i9, i12, i14, i17, i19, i22, i24 ])
+
+/-- [urithiru_core::legacy_removes]:
+    Source: 'crates/urithiru-core/src/lib.rs', lines 207:0-209:1
+    Visibility: public -/
+def legacy_removes
+  (inspected : Bool) (source : Slice Std.U8) (project : Slice Std.U8) :
+  Result Bool
+  := do
+  if inspected
+  then
+    let b ← core.slice.Slice.is_empty source
+    if b
+    then ok false
+    else core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 source project
+  else ok false
 
 end Core

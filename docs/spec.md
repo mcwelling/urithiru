@@ -295,10 +295,16 @@ Results, all in `scripts/check-veil.sh`:
 - **Engine restarts.** A restart stops the containers, may lose mounts and makes execs fail. The model's `start` now matches the code's start and `ensure`: under the start lock, the client ends its own session and starts again (before, `start` required the client to have no session). Lost mounts and failed mount-check execs were already actions; a stopped container keeps its id, label and marker, and resuming starts it whatever its state, so a restart changes nothing else in the decision. The main model's results are unchanged: no violation in 4,362,832 states, 456 goals inductive.
 - **The gate.** `check-veil.sh` treated only a refuted goal (❌) as a failure, so a goal on which cvc5 threw (💥) passed. It now fails on any goal not proved (✅), and on "could not be discharged".
 
+**P5 and P6 (2026-12-03).** Both are single decisions, so they're carried by Aeneas proofs, not the model.
+- **P6.** `urithiru-core::hex10` turns the digest's first 5 bytes into the name's 10 hex digits. Kernel-checked: it never panics (`hex10_spec`), every byte is a lowercase hex digit (`hex10_is_hex`), and different digests give different names (`hex10_injective`). **A finding:** `name_for` hashed `to_string_lossy()` of the path, so two paths that aren't valid UTF-8 could render alike and share a name, against P6's "the bytes of `project_dir`". It now hashes the path's own bytes; names of UTF-8 paths are unchanged.
+- **P5.** `urithiru-core::legacy_removes` decides the legacy removal. Kernel-checked (`legacy_removes_only_this_project`): it removes exactly when `inspect` succeeded and the `/workspace` source is non-empty and equals the project path byte for byte. **A finding:** the driver trimmed all surrounding whitespace from the source, so a legacy container of `/x ` could be removed for project `/x`. It now strips only the template's newline; and it compares bytes, where it compared `Path`s (which also ignore a trailing `/`). The project path is canonical, so a matching legacy mount is still found.
+- **Mutants**, now in `scripts/verify-aeneas.sh`: equality dropped, and a failed inspect ignored (P5); uppercase digits, and a nibble dropped (P6). Each breaks a proof.
+
 **Still to do:**
 - **Refinement:** done for the decisions (2026-12-02). `verification/refinement` proves that the model's `inspect`, mount-check and `leave` steps are exactly what the extracted `decide`, `after_resume` and `leave_removes` decide; eight mutants each break it. The driver's I/O around the decisions is still connected by review (ledger obligations 1–8).
 - **P7 and P10:** fixed (#16, #18), with P8 (#17); the process simulation planned above isn't built.
 - **P11 and engine restarts:** done (2026-12-03); see below.
+- **P5 and P6:** done (2026-12-03); see below.
 - **Try reconstructing the SMT proof for the kernel.**
 
 **Expected first results** (as drafted before the model ran), each a phase 3 design change made only after this spec is signed off:

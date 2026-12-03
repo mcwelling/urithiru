@@ -182,6 +182,32 @@ pub fn oom_kills_during(start: Option<u64>, end: Option<u64>, baseline: Option<u
     }
 }
 
+/// One lowercase hex digit for a nibble (`n < 16`).
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { b'0' + n } else { b'a' + (n - 10) }
+}
+
+/// The hash part of a project's container name (P6): the first 5 bytes of
+/// SHA-256 of the project path, as 10 lowercase hex digits. Every output
+/// byte is a hex digit, and different inputs give different outputs, so
+/// projects whose hashes differ in those 5 bytes (A7) get different names.
+pub fn hex10(d: &[u8; 5]) -> [u8; 10] {
+    [
+        hex_digit(d[0] >> 4), hex_digit(d[0] & 15),
+        hex_digit(d[1] >> 4), hex_digit(d[1] & 15),
+        hex_digit(d[2] >> 4), hex_digit(d[2] & 15),
+        hex_digit(d[3] >> 4), hex_digit(d[3] & 15),
+        hex_digit(d[4] >> 4), hex_digit(d[4] & 15),
+    ]
+}
+
+/// Whether to remove the container under the profile's legacy name (P5):
+/// only when `inspect` succeeded and its `/workspace` mount source is this
+/// project's path, byte for byte.
+pub fn legacy_removes(inspected: bool, source: &[u8], project: &[u8]) -> bool {
+    inspected && !source.is_empty() && source == project
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +275,23 @@ mod tests {
         assert_eq!(oom_kills_during(Some(0), None, Some(0)), 0);
         assert_eq!(oom_kills_during(Some(0), Some(5), None), 0);
         assert_eq!(oom_kills_during(Some(0), Some(u64::MAX), Some(0)), u64::MAX);
+    }
+
+    #[test]
+    fn hex10_is_lowercase_hex() {
+        for d in [[0, 1, 2, 3, 4], [0xff, 0xfe, 0xa0, 0x0a, 0x9f], [0x12, 0x34, 0x56, 0x78, 0x9a]] {
+            let expected: String = d.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex10(&d).to_vec(), expected.into_bytes());
+        }
+    }
+
+    #[test]
+    fn the_legacy_container_is_removed_only_for_this_project() {
+        assert!(legacy_removes(true, b"/p", b"/p"));
+        assert!(!legacy_removes(false, b"/p", b"/p"));
+        assert!(!legacy_removes(true, b"", b""));
+        assert!(!legacy_removes(true, b"/p ", b"/p"));
+        assert!(!legacy_removes(true, b"/q", b"/p"));
     }
 
     #[test]
