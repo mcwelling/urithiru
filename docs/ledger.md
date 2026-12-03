@@ -14,22 +14,32 @@ docs/spec.md (properties, assumptions; owner-signed)
    ├── verification/veil/Model/Mutants.lean    one fix off each: each breaks its property
    │
    ├── crates/urithiru-core                    the design's decisions, as pure Rust
-   │      └─ verification/aeneas/Core/Proofs.lean   Aeneas proofs on the extracted code (kernel-checked)
+   │      ├─ verification/aeneas/Core/Proofs.lean   Aeneas proofs on the extracted code (kernel-checked)
+   │      └─ verification/refinement               the extracted decisions are the model's steps (kernel-checked)
    │
    └── src/lib.rs (start_or_resume_locked)     the driver: locks, engine calls, marker
           └─ unit tests (fake engine), tests/real_engine.rs (real Podman, CI: Docker and Podman)
 ```
 
-The model's `inspect` step and `urithiru_core::decide` are the same decision, written twice. **They are connected by review, not by a refinement proof.** A refinement proof (`step_sim`) is the open gap in this ledger (see Gaps).
+The model's `inspect` step and `urithiru_core::decide` are the same decision, written twice. **They are connected by proof** (`verification/refinement`, gate `scripts/verify-refinement.sh`). The model's decision steps are exactly what the extracted code decides, each stated as an `↔` about Veil's own transition relation, kernel-checked with Lean's standard axioms:
+- `inspect_is_decide`: `inspect` is `decide`;
+- `mount_check_is_after_resume`: `mount_ok`, `mount_lost` and `mount_exec_failed` are `after_resume`;
+- `leave_is_leave_removes`: `leave` is `leave_removes`.
+
+So the code takes no decision the model lacks, and the model none the code doesn't. Eight mutants of the extracted code each break a proof, for example adopt turned into recreate, a failed mount check that recreates, or a leave that always removes. Veil's link from these transitions to the form its invariant proofs use (`tr_eq_wpSucc`) is kernel-checked too.
+
+Two things remain review, not proof:
+- `observe`, which says how the driver builds the `Observation` from what it reads (obligation 8, below);
+- the order and locking of the driver's other steps (obligations 1–7).
 
 ## Per property
 
 | Property | Proof on the model | Carried to code | Other evidence | Needs |
 |---|---|---|---|---|
-| **P1** no session loses its container | Inductive for any number of clients and containers (`#check_invariants`, **SMT-trusted**). Model check: no violation (2 clients, 2 ids). Includes a client leaving (`leave`). | **Theorem** `decide_never_removes_under_a_session` and `decide_refuses_fresh_under_a_session` (kernel-checked); `after_resume_recreates_only_on_a_lost_mount`; `mount_check_spec`; `leave_removes_only_unused`. | Mutants: no shared lock, a failed exec counted as a lost mount, unguarded fresh, no adopting, no guard with a torn marker, an unguarded leave (Syl's old exit): each breaks P1. Fake-engine test: an open session refuses fresh and is adopted. Real Podman: two clients at once, fresh refused, adopting. | A1, A2, A3, A6, A7, A13, A14, A15, A16 |
+| **P1** no session loses its container | Inductive for any number of clients and containers (`#check_invariants`, **SMT-trusted**). Model check: no violation (2 clients, 2 ids). Includes a client leaving (`leave`). | **Theorem** `decide_never_removes_under_a_session` and `decide_refuses_fresh_under_a_session` (kernel-checked); `after_resume_recreates_only_on_a_lost_mount`; `mount_check_spec`; `leave_removes_only_unused`. **Refinement:** the model's `inspect`, mount-check and `leave` steps are the code's decisions, so the model's P1 applies to them. | Mutants: no shared lock, a failed exec counted as a lost mount, unguarded fresh, no adopting, no guard with a torn marker, an unguarded leave (Syl's old exit): each breaks P1. Fake-engine test: an open session refuses fresh and is adopted. Real Podman: two clients at once, fresh refused, adopting. | A1, A2, A3, A6, A7, A13, A14, A15, A16 |
 | **P2** agreement | Inductive, SMT-trusted; model check as for P1. | Not carried by a theorem: it follows from the driver holding the start lock across a whole start (an obligation, below). | Real Podman: two clients starting one project at once name the same container. | A1, A2, A3, A15 |
 | **P3** postcondition of a start | Not modelled as a safety property. | Not carried. | Real-engine tests check running, mounted, label and marker after starts. | A1, A2, A6 |
-| **P4** resume, don't recreate | Inductive (`needless` ghost), SMT-trusted. | **Theorem** `decide_resumes_a_sound_container`. | Unit tests; real-engine resumes keep their container. | A2, A3, A6 |
+| **P4** resume, don't recreate | Inductive (`needless` ghost), SMT-trusted. | **Theorem** `decide_resumes_a_sound_container`; refinement as for P1. | Unit tests; real-engine resumes keep their container. | A2, A3, A6 |
 | **P5** legacy removal confined | Not modelled. | Not carried. | Unit tests. | A7 |
 | **P6** deterministic naming | Not modelled. | Not carried. | Unit tests. | A7, A16 |
 | **P7** no leftover processes | Not modelled. | Not carried. | Real tests of timeouts and cancels (Syl's `real_podman.rs`). Both known gaps fixed: the cleanup scans until a pass kills nothing (unit test, Linux: a command forking throughout), and leaves a tombstone that every exec checks before it runs (unit test: a command started after its cleanup never runs, failing without the tombstone). Real-engine test `a_cancelled_command_leaves_nothing_running`: a forking command that times out, and 20 commands cancelled as they start. | A8, A9, A11 |
@@ -37,7 +47,7 @@ The model's `inspect` step and `urithiru_core::decide` are the same decision, wr
 | **P9** exec returns on time | Not modelled. | Not carried. | Real timeout test. Unit tests that a child doesn't keep a pipe it inherited by mistake (`spawn.rs`, with a control showing it would without the fix). | A12, A17 |
 | **P10** OOM kills only to commands that could cause them | Not modelled. | **Theorems** `oom_kills_during_counts_only_while_running` (the count at the end less the later of the counts at the command's start and the client's start, with no underflow) and `oom_kills_during_unknown_is_zero` (kernel-checked). | The shared counter is gone: each exec's wrapper reads the count just before and just after its command, while its own process is alive, and reports both on a last stderr line that `exec` takes off. Unit tests of that line and of the wrapper. Real-engine test `an_oom_kill_goes_only_to_commands_that_were_running`: the killed command and one running alongside report the kill, and a command started afterwards doesn't. | A11 |
 | **P11** no cross-project removal | Not modelled. | Not carried. | The code now runs `rmi` without `-f`, so it meets P11 by construction; the real tests don't exercise a second project's container. | A6 |
-| **P12** no mutual recreation | Inductive, SMT-trusted. | **Theorem** `decide_refuses_the_other_engine_in_use`; adopting is covered by `decide_never_removes_under_a_session`. | Mutant (no guard, no engine in the marker) breaks P12. Fake-engine and real tests of adopting. | A2, A15 |
+| **P12** no mutual recreation | Inductive, SMT-trusted. | **Theorem** `decide_refuses_the_other_engine_in_use`; adopting is covered by `decide_never_removes_under_a_session`; refinement as for P1. | Mutant (no guard, no engine in the marker) breaks P12. Fake-engine and real tests of adopting. | A2, A15 |
 | **P13** finished commands keep what they started | Not modelled. | Not carried. | Real test `a_finished_command_keeps_its_server` (Syl). | A8 |
 
 ## What the model changed
@@ -57,6 +67,7 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 5. Every removal of the container during a start goes through a `Decision::Recreate` from `decide`, or an `AfterResume::Recreate` from a mount check that ran (`mount_check` on `mountpoint`'s exit code).
 6. A session lasts as long as the client: the shared lock's file lives in the `Container` and its clones, and is released when the last is dropped or the process exits.
 7. `remove_if_unused` holds the start lock, ends its own session before probing, and removes only when `leave_removes` says so. Callers that leave a project use it, not `remove`.
+8. The `Observation` that `start_or_resume_locked` builds is the refinement's `observe`: `marker` is `OtherEngine` when the marker names the other engine, else `Mine` when its id is the live container on this engine, else `Stale` if there is a marker, else `Absent` (and `Absent` when `fresh`); `label_ok` holds only for `Mine`; and a mount check that ran (`Mounted`, `Unmounted`) reports the mount as it is (`mountSaw`).
 
 **A finding from the tests:** a released `flock` can look held for a moment while the same process forks a child, because the child holds a copy of every descriptor until it execs. A waiting start just waits; a `fresh` issued in that instant is refused and can be retried. The tests retry for up to two seconds.
 
@@ -64,12 +75,12 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 
 ## Gaps
 
-- **Refinement.** No proof that `decide` (and the driver's sequence) refines the Veil model's actions; the connection is by review.
+- **The driver's sequence.** The decisions are proved to be the model's steps, but the driver's I/O around them is not: that it reads, removes, runs and writes in the model's order under the locks, and builds the observation as `observe` does (obligations 1–8). A proof would need a model of the engine and the filesystem, as the planned process simulation would.
 - **SMT trust.** The model's invariants are cvc5-checked and trusted, not reconstructed for Lean's kernel. Reconstruction hasn't been tried.
 - **Not modelled:** P11's two projects and a shared image; full engine restarts (lost mounts are modelled); P3, P5, P6.
 - **P8 without python3.** In an image with no python3 3.9+, PID reuse is narrowed, not ruled out (A10).
 - **P7's bound under a fork storm.** A command that forks faster than the cleanup kills could keep it scanning; passes stop at 1,000 and the caller stops waiting after 10 s. The process simulation planned in the spec isn't built.
-- **Not in CI:** the Veil and Aeneas gates need the correctness toolchain; they run locally (`scripts/check-veil.sh`, `scripts/verify-aeneas.sh`).
+- **Not in CI:** the Veil, Aeneas and refinement gates need the correctness toolchain; they run locally (`scripts/check-veil.sh`, `scripts/verify-aeneas.sh`, `scripts/verify-refinement.sh`).
 
 ## Trusted base
 

@@ -1,0 +1,16 @@
+name = "refinement"
+version = "0.1.0"
+defaultTargets = ["Refinement"]
+
+# The code (Aeneas's extraction of urithiru-core) and the model (Veil), in
+# one build, so a theorem can mention both.
+[[require]]
+name = "«core-verification»"
+path = "../aeneas"
+
+[[require]]
+name = "model"
+path = "../veil"
+
+[[lean_lib]]
+name = "Refinement"

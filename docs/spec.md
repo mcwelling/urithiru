@@ -291,7 +291,7 @@ Results, all in `scripts/check-veil.sh`:
 **Leaving (2026-12-02).** `Container::remove_if_unused` ends a client's session and, under the start lock, removes the container only if no other session is open. The model gains a `leave` action: the fixed design still shows no violation (4,362,832 states), its invariants are still inductive (456 goals, SMT-trusted), and a mutant whose leave removes regardless (Syl's old exit) breaks P1. Kernel-checked: `leave_removes_only_unused`.
 
 **Still to do:**
-- **Refinement:** connect `decide` to the model's actions by proof (`step_sim`), not only by review.
+- **Refinement:** done for the decisions (2026-12-02). `verification/refinement` proves that the model's `inspect`, mount-check and `leave` steps are exactly what the extracted `decide`, `after_resume` and `leave_removes` decide; eight mutants each break it. The driver's I/O around the decisions is still connected by review (ledger obligations 1–8).
 - **P7 and P10:** fixed (#16, #18), with P8 (#17); the process simulation planned above isn't built.
 - **P11 and engine restarts:** the model checks lost mounts, but not P11's two projects and shared image, and not full restarts.
 - **Try reconstructing the SMT proof for the kernel.**

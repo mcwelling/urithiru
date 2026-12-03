@@ -1,3 +1,4 @@
 /target
 /verification/veil/.lake
 /verification/aeneas/.lake
+/verification/refinement/.lake
