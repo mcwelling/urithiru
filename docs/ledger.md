@@ -73,10 +73,6 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 
 **A finding from Syl's tests:** on macOS the standard library makes a pipe and only then marks it close-on-exec, so a child spawned by another thread in between inherits it. A long-lived child (an MCP server, a slow `exec`) then holds the pipe open, and whoever reads it waits past any timeout, which breaks P9. A standalone reproduction stalled 6 of 3,000 short commands under load. Every child Urithiru spawns now closes, just before exec, each descriptor above stderr that isn't close-on-exec (`src/spawn.rs`); the reproduction then stalled none. This relies on every spawn in the process doing the same or being short-lived (**A17**): Syl does the same for its own spawns.
 
-## Gates
-
-`scripts/verify-aeneas.sh`, `scripts/check-veil.sh` and `scripts/verify-refinement.sh` run in CI (`.github/workflows/proofs.yml`, about 30 minutes) on every push to `main` and on pull requests that touch the core crate, the proofs or the scripts, and locally with the correctness toolchain. CI uses the Aeneas release for the pinned rev, which bundles its Charon; the workflow's `AENEAS_RELEASE` moves with the pin.
-
 ## Gaps
 
 - **The driver's sequence.** The decisions are proved to be the model's steps, but the driver's I/O around them is not: that it reads, removes, runs and writes in the model's order under the locks, and builds the observation as `observe` does (obligations 1–8). A proof would need a model of the engine and the filesystem, as the planned process simulation would.
@@ -84,6 +80,7 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 - **Not modelled:** P11's two projects and a shared image; full engine restarts (lost mounts are modelled); P3, P5, P6.
 - **P8 without python3.** In an image with no python3 3.9+, PID reuse is narrowed, not ruled out (A10).
 - **P7's bound under a fork storm.** A command that forks faster than the cleanup kills could keep it scanning; passes stop at 1,000 and the caller stops waiting after 10 s. The process simulation planned in the spec isn't built.
+- **Not in CI:** the Veil, Aeneas and refinement gates take about 30 minutes together, too slow for every PR; they run locally with the correctness toolchain (`scripts/verify-aeneas.sh`, `scripts/check-veil.sh`, `scripts/verify-refinement.sh`). The scripts also run on Linux, using the Aeneas release for the pinned rev, which bundles its Charon.
 
 ## Trusted base
 
