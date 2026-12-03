@@ -1,0 +1,81 @@
+name: Proofs
+
+# The three proof gates (docs/ledger.md): the Aeneas proofs about
+# urithiru-core, the Veil model checks and invariants, and the refinement
+# proofs joining them. Each also checks that the checked-in Lean matches its
+# source (the extraction, the generated models).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - crates/urithiru-core/**
+      - verification/**
+      - scripts/**
+      - Cargo.lock
+      - .github/workflows/proofs.yml
+  workflow_dispatch:
+
+env:
+  # The Aeneas release built from the rev verification/aeneas/lakefile.toml
+  # pins; it bundles the Charon that rev pins (charon-pin). Bump together.
+  AENEAS_RELEASE: nightly-2026.11.09-5a392f4
+  CHARON_RUST: nightly-2026-09-17
+
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install Charon's Rust toolchain
+        run: rustup toolchain install $CHARON_RUST --profile minimal --component rustc-dev,llvm-tools,rust-src
+      - name: Install Aeneas and Charon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          T=$HOME/.local/share/correctness-toolchain
+          mkdir -p $T/aeneas
+          gh release download $AENEAS_RELEASE -R AeneasVerif/aeneas -p aeneas-linux-x86_64.tar.gz -O $RUNNER_TEMP/aeneas.tar.gz
+          tar xzf $RUNNER_TEMP/aeneas.tar.gz -C $T/aeneas
+          cat > $T/env.sh <<SH
+          export CORRECTNESS_TOOLCHAIN=$T
+          export CHARON=$T/aeneas/charon
+          export AENEAS=$T/aeneas/aeneas
+          export VEIL_HOME=$T/veil
+          export LD_LIBRARY_PATH=$T/aeneas/libs\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
+          export PATH=\$HOME/.elan/bin:\$PATH
+          SH
+          . $T/env.sh
+          $CHARON version
+          $AENEAS -help | head -1 || true
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+      - uses: Swatinem/rust-cache@v2
+      - name: Aeneas gate
+        run: scripts/verify-aeneas.sh
+      - name: Veil gate
+        run: scripts/check-veil.sh
+      - name: Refinement gate
+        run: scripts/verify-refinement.sh
+      - name: Generated files are committed
+        run: git diff --exit-code
+      - name: Disk left
+        if: always()
+        run: df -h /
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: proof-logs
+          path: target/*.log
