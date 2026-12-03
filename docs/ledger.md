@@ -1,6 +1,6 @@
 # Coverage ledger: Urithiru's container lifecycle
 
-What is proved, what is only tested, and what is assumed, per property of [`spec.md`](spec.md) (revision 4). Measured against the previous bar (unit tests and a few real-engine tests), not against perfection: this is not a claim that the lifecycle is bug-free.
+What is proved, what is only tested, and what is assumed, per property of [`spec.md`](spec.md) (revision 5). Measured against the previous bar (unit tests and a few real-engine tests), not against perfection: this is not a claim that the lifecycle is bug-free.
 
 As of 2026-12-02, on the `lifecycle-fix` branch.
 
@@ -67,7 +67,6 @@ These are what the proofs assume of the code around `decide`. They're met by rev
 - **Refinement.** No proof that `decide` (and the driver's sequence) refines the Veil model's actions; the connection is by review.
 - **SMT trust.** The model's invariants are cvc5-checked and trusted, not reconstructed for Lean's kernel. Reconstruction hasn't been tried.
 - **Not modelled:** P11's two projects and a shared image; full engine restarts (lost mounts are modelled); P3, P5, P6.
-- **P10 and `ensure`.** The client's baseline is read when a start runs, so also when `ensure` restarts the container, but not when `ensure` finds it running. A command that overlaps such an `ensure` may report a kill from before it, which P10's last bullet rules out if read strictly.
 - **P8 without python3.** In an image with no python3 3.9+, PID reuse is narrowed, not ruled out (A10).
 - **P7's bound under a fork storm.** A command that forks faster than the cleanup kills could keep it scanning; passes stop at 1,000 and the caller stops waiting after 10 s. The process simulation planned in the spec isn't built.
 - **Not in CI:** the Veil and Aeneas gates need the correctness toolchain; they run locally (`scripts/check-veil.sh`, `scripts/verify-aeneas.sh`).
