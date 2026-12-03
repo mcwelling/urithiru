@@ -20,10 +20,12 @@ else
   lake build Model.Current Model.Protocol Model.Mutants > $LOG 2>&1
 fi
 python3 $ROOT/scripts/veil_expect.py $LOG Model/Current.lean Model/Protocol.lean Model/Mutants.lean || exit 1
-# The invariants must be proved (a failure shows as ❌ under #check_invariants).
-# (Invariant results read "name ... ❌"; the mutants' expected "❌ Violation" lines don't.)
-if grep -q '\.\.\. ❌' $LOG; then
-  print -u2 "an invariant isn't inductive; see $LOG"; exit 1
+# The invariants must be proved. Under #check_invariants each goal reads
+# "name ... ✅"; anything else (❌ refuted, 💥 the solver threw, ❓ unknown)
+# leaves it unproved, and Veil also reports "could not be discharged".
+# (The mutants' expected "❌ Violation" lines have no "...".)
+if grep -qE '\.\.\. [^✅]' $LOG || grep -q 'could not be discharged' $LOG; then
+  print -u2 "an invariant isn't proved; see $LOG"; grep -E '\.\.\. [^✅]|could not be discharged' $LOG | head -5 >&2; exit 1
 fi
 grep -o 'Trusting SMT solver for [0-9]* goals' $LOG | sed 's/^/note: /'
 

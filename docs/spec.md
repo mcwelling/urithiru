@@ -185,7 +185,7 @@ The marker is a host file holding an id. It does not yet record the engine. Each
    3. `mounted ← exec(name, mountpoint -q /workspace) succeeded`. **A failed exec still counts as unmounted.** If not mounted: `rm -f(name)`, then a cold start.
 5. **Otherwise:**
    1. `remove_legacy`;
-   2. `rm -f(name)`, plus, if `fresh`, **`rmi(image)` without `-f`, which fails while any container uses the image. (Before, `rmi -f` on Podman first removed every container, of any project, built from it: P11 was broken. The code now meets P11; the model doesn't check it yet.)**
+   2. `rm -f(name)`, plus, if `fresh`, **`rmi(image)` without `-f`, which fails while any container uses the image. (Before, `rmi -f` on Podman first removed every container, of any project, built from it: P11 was broken. The code now meets P11, and the model checks it: see section 5.)**
    3. a cold start.
 6. **`sync_runtimes`: write the `go.mod` version into mise's system config; read the declared runtimes in the container; run the installer container for any missing (a separate container, mounting the shared runtimes volume read-write; it can take minutes).**
 7. `oom_seen ← read_oom_kills()`.
@@ -290,10 +290,15 @@ Results, all in `scripts/check-veil.sh`:
 
 **Leaving (2026-12-02).** `Container::remove_if_unused` ends a client's session and, under the start lock, removes the container only if no other session is open. The model gains a `leave` action: the fixed design still shows no violation (4,362,832 states), its invariants are still inductive (456 goals, SMT-trusted), and a mutant whose leave removes regardless (Syl's old exit) breaks P1. Kernel-checked: `leave_removes_only_unused`.
 
+**Two projects and engine restarts (2026-12-03).**
+- **P11.** `ProtocolProjects` adds a second project whose containers share the baked image, and `rmi`, which a hard remove or a fresh start runs on it. Without `-f`, `rmi` fails, changing nothing, while any container uses the image. Results: no violation (1 client, 263,908 states); P11 inductive for any size (22 goals, SMT-trusted); witnesses that both projects' containers can share the image with a session open, and that `rmi` removes the image once nothing uses it. The mutant `RmiForce` (`rmi -f`: Podman first removes every container using the image, Docker only untags it) breaks P11 in two steps: the other project runs a container on Podman, and our `rmi -f` removes it.
+- **Engine restarts.** A restart stops the containers, may lose mounts and makes execs fail. The model's `start` now matches the code's start and `ensure`: under the start lock, the client ends its own session and starts again (before, `start` required the client to have no session). Lost mounts and failed mount-check execs were already actions; a stopped container keeps its id, label and marker, and resuming starts it whatever its state, so a restart changes nothing else in the decision. The main model's results are unchanged: no violation in 4,362,832 states, 456 goals inductive.
+- **The gate.** `check-veil.sh` treated only a refuted goal (❌) as a failure, so a goal on which cvc5 threw (💥) passed. It now fails on any goal not proved (✅), and on "could not be discharged".
+
 **Still to do:**
 - **Refinement:** done for the decisions (2026-12-02). `verification/refinement` proves that the model's `inspect`, mount-check and `leave` steps are exactly what the extracted `decide`, `after_resume` and `leave_removes` decide; eight mutants each break it. The driver's I/O around the decisions is still connected by review (ledger obligations 1–8).
 - **P7 and P10:** fixed (#16, #18), with P8 (#17); the process simulation planned above isn't built.
-- **P11 and engine restarts:** the model checks lost mounts, but not P11's two projects and shared image, and not full restarts.
+- **P11 and engine restarts:** done (2026-12-03); see below.
 - **Try reconstructing the SMT proof for the kernel.**
 
 **Expected first results** (as drafted before the model ran), each a phase 3 design change made only after this spec is signed off:

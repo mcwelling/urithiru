@@ -24,13 +24,26 @@ The design:
   leave_guard   a client leaving (remove_if_unused) ends its session and,
                 under the start lock, removes the container only if no other
                 session is open
+  rmi_plain     removing the shared image (a hard remove, or fresh) uses rmi
+                without -f, which fails while any container uses the image
+
+Every start (start_or_resume, and ensure after an engine restart stops the
+container) ends the client's own session under the start lock and starts
+again. An engine restart's other effects are already actions: a lost mount
+(lose_mount) and a failing exec of the mount check (mount_exec_failed); a
+stopped container keeps its id, label and marker.
+
+ProtocolProjects adds a second project whose containers share the baked
+image (P11), checked at one client: the only operation that reaches another
+project's container is rmi.
 
 Run from anywhere; scripts/check-veil.sh builds and judges them.
 """
 from pathlib import Path
 
 DIR = Path(__file__).resolve().parent.parent / "verification/veil/Model"
-FIXED = dict(lock=True, guard=True, atomic=True, mount_exec=True, fresh_guard=True, adopt=True, engine_marker=True, leave_guard=True)
+FIXED = dict(lock=True, guard=True, atomic=True, mount_exec=True, fresh_guard=True, adopt=True, engine_marker=True, leave_guard=True,
+             rmi_plain=True, projects=False)
 
 PROPS = {
     "P1": "safety [P1] ¬ p1bad",
@@ -39,6 +52,7 @@ PROPS = {
     "P2": "safety [P2] session C X ∧ session D Y ∧ ceng C = ceng D ∧ named (ceng C) X ∧ named (ceng D) Y → X = Y",
     "P4": "safety [P4] ¬ needless",
     "P12": "safety [P12] (∃ x, session C x) ∧ (∃ y, session D y) → ceng C = ceng D",
+    "P11": "safety [P11] ¬ p11bad",
 }
 
 # Inductive invariants for the fixed design (beyond the safety properties).
@@ -73,6 +87,8 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w(f"veil module {name}")
     w("type client")
     w("type cid")
+    if f["projects"]:
+        w("type oid                             -- another project's containers")
     w("enum PC = {Idle, Read, Inspect, Resume, Rm, Run, Write, WTrunc, WFill}")
     w("enum Opt = {O1, O2}")
     w("enum Eng = {Podman, Docker}")
@@ -94,6 +110,10 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("relation lk : client → Bool              -- holds the start lock")
     w("individual p1bad : Bool                  -- ghost: a session's container was removed (P1)")
     w("individual needless : Bool               -- ghost: a sound, current container was recreated (P4)")
+    if f["projects"]:
+        w("relation other : Eng → oid → Bool        -- another project's containers, from the shared image")
+        w("relation image : Eng → Bool              -- the baked image both projects use")
+        w("individual p11bad : Bool                 -- ghost: another project's container was removed (P11)")
     w("")
     w("#gen_state")
     w("")
@@ -111,22 +131,29 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("ghost relation saved_unmounted (c : client) := ∃ x, saved c x ∧ named (ceng c) x ∧ ¬ mounted x")
     w("-- The current marker names this client's live, sound container.")
     w("ghost relation sound_current (c : client) := ∃ x, marker x ∧ markerEng = ceng c ∧ named (ceng c) x ∧ lbl x = opt c ∧ mounted x")
+    if f["projects"]:
+        w("-- rmi without -f succeeds only when no container uses the image.")
+        w("ghost relation image_unused (e : Eng) := (∀ x, ¬ named e x) ∧ (∀ o, ¬ other e o)")
+        w("ghost relation other_on (e : Eng) := ∃ o, other e o")
     w("")
     w("after_init {")
     for s in ["named E X := false", "lbl X := O1", "mounted X := false", "used X := false", "marker X := false",
               "markerEng := Podman", "pc C := Idle", "opt C := O1", "ceng C := Podman", "fresh C := false",
               "saved C X := false", "savedEng C := Podman", "tmp C X := false", "session C X := false",
-              "lk C := false", "p1bad := false", "needless := false"]:
+              "lk C := false", "p1bad := false", "needless := false"] + (
+              ["other E O := false", "image E := false", "p11bad := false"] if f["projects"] else []):
         w(f"  {s}")
     w("}")
     w("")
 
+    # start_or_resume, or ensure once an engine restart has stopped the
+    # container: under the start lock the client ends its own session first.
     def start(act, is_fresh):
         w(f"action {act} (c : client) {{")
         w("  require pc c = Idle")
-        w("  require ∀ x, ¬ session c x")
         if f["lock"]:
             w("  require lock_free")
+        w("  session c X := false")
         w("  lk c := true")
         w(f"  fresh c := {'true' if is_fresh else 'false'}")
         w("  pc c := Read")
@@ -230,6 +257,8 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("  used x := true")
     w("  lbl x := opt c")
     w("  mounted x := true")
+    if f["projects"]:
+        w("  image (ceng c) := true  -- a cold start builds the image if it's missing")
     w("  pc c := Write")
     w("}")
     w("")
@@ -304,9 +333,38 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("  mounted x := false")
     w("}")
     w("")
+    if f["projects"]:
+        w("-- The other project starts and removes its own containers (by its own name).")
+        w("action other_run (e : Eng) (o : oid) {")
+        w("  image e := true")
+        w("  other e o := true")
+        w("}")
+        w("")
+        w("action other_rm (e : Eng) (o : oid) {")
+        w("  other e o := false")
+        w("}")
+        w("")
+        w("-- A hard remove, or a fresh start after its rm, removes the shared image.")
+        w("-- (remove(hard) takes no lock, so any time.)")
+        if f["rmi_plain"]:
+            w("-- Without -f it fails, changing nothing, while any container uses the image.")
+            w("action rmi (c : client) {")
+            w("  require image_unused (ceng c)")
+            w("  image (ceng c) := false")
+        else:
+            w("action rmi (c : client) {")
+            w("  -- rmi -f: Podman first removes every container using the image; Docker only untags it.")
+            w("  if ceng c = Podman then")
+            w("    if other_on (ceng c) then")
+            w("      p11bad := true")
+            w("    other (ceng c) O := false")
+            w("    named (ceng c) X := false")
+            w("  image (ceng c) := false")
+        w("}")
+        w("")
     for p in props:
         w(PROPS[p])
-    if invariants:
+    if invariants is True:
         for inv in INVARIANTS:
             w(inv)
     w("")
@@ -316,7 +374,22 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
         w(f"-- expect: {expect}")
         w(f"#model_check {size} {{ }}")
         w("")
-    if witness:
+    if witness == "projects":
+        w("-- Non-vacuity: both projects' containers on one engine, sharing the image, with a session open.")
+        w("sat trace [projects_share_image] {")
+        for a in ["other_run", "start", "read", "inspect", "rm", "run_ok", "write", "wfill"]:
+            w(f"  {a}")
+        w("  assert (∃ c x o, session c x ∧ named (ceng c) x ∧ other (ceng c) o ∧ image (ceng c))")
+        w("}")
+        w("")
+        w("-- Non-vacuity: rmi does remove the image once no container uses it.")
+        w("sat trace [rmi_removes_unused] {")
+        for a in ["other_run", "other_rm", "rmi"]:
+            w(f"  {a}")
+        w("  assert (∀ e, ¬ image e)")
+        w("}")
+        w("")
+    elif witness:
         w("-- Non-vacuity: two clients share a container in open sessions.")
         w("sat trace [two_sessions_share] {")
         for a in ["start", "read", "inspect", "rm", "run_ok", "write", "wfill",
@@ -333,7 +406,7 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
         w("  assert (∃ c d x, c ≠ d ∧ opt c ≠ opt d ∧ session c x ∧ session d x)")
         w("}")
         w("")
-    if invariants:
+    if invariants is not False:
         w("#check_invariants")
     w(f"end {name}")
     w("")
@@ -345,6 +418,8 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
 # found so far needs two clients and two containers. (3 clients and 4 ids ran
 # over 20 minutes without finishing once mounts could be lost at any time.)
 SMALL = "{ client := Fin 2, cid := Fin 2 }"
+# P11 needs one client of this project; the other project is the environment.
+PROJECTS = "{ client := Fin 1, cid := Fin 2, oid := Fin 1 }"
 
 # One fix off each: must violate the property it protects.
 MUTANTS = [
@@ -357,6 +432,7 @@ MUTANTS = [
     # without it, each breaks its property again.
     ("NoGuardTornMarker", {"guard": False, "atomic": False}, "P1", "No session guard on a stale marker, and a truncating marker write: a crash mid-write loses a session's container."),
     ("NoGuardNoEngineInMarker", {"guard": False, "engine_marker": False}, "P12", "No session guard on a stale marker, and no engine in the marker: two engines hold sessions at once."),
+    ("RmiForce", {"projects": True, "rmi_plain": False}, "P11", "rmi -f on the shared image: on Podman it removes another project's containers (the code before the fix)."),
 ]
 
 # Fixes the session guard makes optional for the properties: each must show
@@ -381,8 +457,17 @@ def main():
         invariants=True, witness=True,
     )
     optional = [module(n, dict(FIXED, **off), ["P1", "P2", "P4", "P12"], [("no violation", SMALL)], note) for n, off, note in OPTIONAL]
-    (DIR / "Protocol.lean").write_text("\n".join(head) + proto + "\n".join(optional))
-    muts = [module(n, dict(FIXED, **off), [prop], [(f"violates {prop}", SMALL)], note) for n, off, prop, note in MUTANTS]
+    # P11's only invariant is the property itself: no action of the fixed
+    # design sets p11bad, so #check_invariants proves it for any size.
+    projects = module(
+        "ProtocolProjects", dict(FIXED, projects=True), ["P11"],
+        [("no violation", PROJECTS)],
+        "Two projects sharing the baked image (P11): every fix on.",
+        invariants=[], witness="projects",
+    )
+    (DIR / "Protocol.lean").write_text("\n".join(head) + proto + "\n".join(optional) + projects)
+    size = lambda off: PROJECTS if off.get("projects") else SMALL
+    muts = [module(n, dict(FIXED, **off), [prop], [(f"violates {prop}", size(off))], note) for n, off, prop, note in MUTANTS]
     (DIR / "Mutants.lean").write_text("\n".join(head) + "\n".join(muts))
     print(f"wrote Protocol.lean and Mutants.lean ({len(MUTANTS)} mutants)")
 
