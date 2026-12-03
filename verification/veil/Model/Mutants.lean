@@ -64,7 +64,7 @@ after_init {
 
 action start (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
+  session c X := false
   lk c := true
   fresh c := false
   pc c := Read
@@ -72,7 +72,7 @@ action start (c : client) {
 
 action start_fresh (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
+  session c X := false
   lk c := true
   fresh c := true
   pc c := Read
@@ -305,8 +305,8 @@ after_init {
 
 action start (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := false
   pc c := Read
@@ -314,8 +314,8 @@ action start (c : client) {
 
 action start_fresh (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := true
   pc c := Read
@@ -549,8 +549,8 @@ after_init {
 
 action start (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := false
   pc c := Read
@@ -558,8 +558,8 @@ action start (c : client) {
 
 action start_fresh (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := true
   pc c := Read
@@ -788,8 +788,8 @@ after_init {
 
 action start (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := false
   pc c := Read
@@ -797,8 +797,8 @@ action start (c : client) {
 
 action start_fresh (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := true
   pc c := Read
@@ -1029,8 +1029,8 @@ after_init {
 
 action start (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := false
   pc c := Read
@@ -1038,8 +1038,8 @@ action start (c : client) {
 
 action start_fresh (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := true
   pc c := Read
@@ -1272,8 +1272,8 @@ after_init {
 
 action start (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := false
   pc c := Read
@@ -1281,8 +1281,8 @@ action start (c : client) {
 
 action start_fresh (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := true
   pc c := Read
@@ -1516,8 +1516,8 @@ after_init {
 
 action start (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := false
   pc c := Read
@@ -1525,8 +1525,8 @@ action start (c : client) {
 
 action start_fresh (c : client) {
   require pc c = Idle
-  require ∀ x, ¬ session c x
   require lock_free
+  session c X := false
   lk c := true
   fresh c := true
   pc c := Read
@@ -1687,3 +1687,280 @@ safety [P12] (∃ x, session C x) ∧ (∃ y, session D y) → ceng C = ceng D
 #model_check { client := Fin 2, cid := Fin 2 } { }
 
 end NoGuardNoEngineInMarker
+
+/-! rmi -f on the shared image: on Podman it removes another project's containers (the code before the fix). -/
+veil module RmiForce
+type client
+type cid
+type oid                             -- another project's containers
+enum PC = {Idle, Read, Inspect, Resume, Rm, Run, Write, WTrunc, WFill}
+enum Opt = {O1, O2}
+enum Eng = {Podman, Docker}
+
+relation named : Eng → cid → Bool     -- the container holding the name, per engine
+function lbl : cid → Opt              -- its label (the whole definition, abstracted)
+relation mounted : cid → Bool         -- /workspace still mounted
+relation used : cid → Bool            -- ids ever allocated (A3)
+relation marker : cid → Bool          -- the host marker file
+individual markerEng : Eng            -- the engine it records
+function pc : client → PC
+function opt : client → Opt
+function ceng : client → Eng
+relation fresh : client → Bool
+relation saved : client → cid → Bool
+function savedEng : client → Eng
+relation tmp : client → cid → Bool
+relation session : client → cid → Bool  -- holds the shared session lock
+relation lk : client → Bool              -- holds the start lock
+individual p1bad : Bool                  -- ghost: a session's container was removed (P1)
+individual needless : Bool               -- ghost: a sound, current container was recreated (P4)
+relation other : Eng → oid → Bool        -- another project's containers, from the shared image
+relation image : Eng → Bool              -- the baked image both projects use
+individual p11bad : Bool                 -- ghost: another project's container was removed (P11)
+
+#gen_state
+
+ghost relation others_in_session (c : client) := ∃ d x, d ≠ c ∧ session d x
+ghost relation marker_mine (c : client) := savedEng c = ceng c ∧ ∃ x, saved c x ∧ named (ceng c) x
+ghost relation marker_other (c : client) := savedEng c ≠ ceng c ∧ ∃ x, saved c x
+ghost relation label_ok (c : client) := ∃ x, saved c x ∧ named (ceng c) x ∧ lbl x = opt c
+ghost relation held_by_other (c : client) := ∃ d x, d ≠ c ∧ session d x ∧ named (ceng c) x
+ghost relation taken (e : Eng) := ∃ x, named e x
+ghost relation lock_free := ∀ d, ¬ lk d
+ghost relation saved_mounted (c : client) := ∃ x, saved c x ∧ mounted x
+ghost relation saved_unmounted (c : client) := ∃ x, saved c x ∧ named (ceng c) x ∧ ¬ mounted x
+-- The current marker names this client's live, sound container.
+ghost relation sound_current (c : client) := ∃ x, marker x ∧ markerEng = ceng c ∧ named (ceng c) x ∧ lbl x = opt c ∧ mounted x
+-- rmi without -f succeeds only when no container uses the image.
+ghost relation image_unused (e : Eng) := (∀ x, ¬ named e x) ∧ (∀ o, ¬ other e o)
+ghost relation other_on (e : Eng) := ∃ o, other e o
+
+after_init {
+  named E X := false
+  lbl X := O1
+  mounted X := false
+  used X := false
+  marker X := false
+  markerEng := Podman
+  pc C := Idle
+  opt C := O1
+  ceng C := Podman
+  fresh C := false
+  saved C X := false
+  savedEng C := Podman
+  tmp C X := false
+  session C X := false
+  lk C := false
+  p1bad := false
+  needless := false
+  other E O := false
+  image E := false
+  p11bad := false
+}
+
+action start (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  lk c := true
+  fresh c := false
+  pc c := Read
+}
+
+action start_fresh (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  lk c := true
+  fresh c := true
+  pc c := Read
+}
+
+action set_opt (c : client) (v : Opt) {
+  require pc c = Idle
+  require ∀ x, ¬ session c x
+  opt c := v
+}
+
+action set_engine (c : client) (v : Eng) {
+  require pc c = Idle
+  require ∀ x, ¬ session c x
+  ceng c := v
+}
+
+action read (c : client) {
+  require pc c = Read
+  if fresh c then
+    saved c X := false
+  else
+    saved c X := marker X
+  savedEng c := markerEng
+  pc c := Inspect
+}
+
+action inspect (c : client) {
+  require pc c = Inspect
+  if fresh c then
+    if others_in_session c then
+      pc c := Idle
+      lk c := false
+      fresh c := false
+    else
+      pc c := Rm
+  else
+    if marker_mine c then
+      if label_ok c then
+        pc c := Resume
+      else
+        if others_in_session c then
+          pc c := Resume
+        else
+          pc c := Rm
+    else
+      if marker_other c ∧ others_in_session c then
+        pc c := Idle
+        lk c := false
+        fresh c := false
+      else
+        if others_in_session c then
+          pc c := Idle
+          lk c := false
+          fresh c := false
+        else
+          pc c := Rm
+}
+
+-- The mount check after start: mounted, really lost, or the exec failed.
+action mount_ok (c : client) {
+  require pc c = Resume
+  require saved_mounted c
+  pc c := Write
+}
+
+-- A successful check found the mount lost: removing is P1's exception.
+action mount_lost (c : client) {
+  require pc c = Resume
+  require saved_unmounted c
+  named (ceng c) X := false
+  pc c := Run
+}
+
+action mount_exec_failed (c : client) {
+  require pc c = Resume
+  pc c := Write
+}
+
+action rm (c : client) {
+  require pc c = Rm
+  if held_by_other c then
+    p1bad := true
+  if ¬ fresh c ∧ sound_current c then
+    needless := true
+  named (ceng c) X := false
+  pc c := Run
+}
+
+action run_ok (c : client) (x : cid) {
+  require pc c = Run
+  require ¬ taken (ceng c)
+  require ¬ used x
+  named (ceng c) x := true
+  used x := true
+  lbl x := opt c
+  mounted x := true
+  image (ceng c) := true  -- a cold start builds the image if it's missing
+  pc c := Write
+}
+
+action run_fail (c : client) {
+  require pc c = Run
+  require taken (ceng c)
+  pc c := Idle
+  lk c := false
+  fresh c := false
+}
+
+action write (c : client) {
+  require pc c = Write
+  if taken (ceng c) then
+    tmp c X := named (ceng c) X
+    pc c := WFill
+  else
+    pc c := Idle
+    lk c := false
+    fresh c := false
+}
+
+-- Write the marker, take the shared session lock, release the start lock.
+action wfill (c : client) {
+  require pc c = WFill
+  marker X := tmp c X
+  markerEng := ceng c
+  session c X := tmp c X
+  pc c := Idle
+  lk c := false
+  fresh c := false
+}
+
+-- A client leaves (remove_if_unused): it ends its session and, under the
+-- start lock, removes the container only if no other session is open.
+action leave (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  if ¬ others_in_session c then
+    if held_by_other c then
+      p1bad := true
+    named (ceng c) X := false
+}
+
+action end_session (c : client) {
+  require pc c = Idle
+  session c X := false
+}
+
+-- A client may crash anywhere (A13); the OS releases its locks.
+action crash (c : client) {
+  pc c := Idle
+  session c X := false
+  saved c X := false
+  tmp c X := false
+  lk c := false
+  fresh c := false
+}
+
+-- An engine restart can drop a container's /workspace mount.
+action lose_mount (x : cid) {
+  mounted x := false
+}
+
+-- The other project starts and removes its own containers (by its own name).
+action other_run (e : Eng) (o : oid) {
+  image e := true
+  other e o := true
+}
+
+action other_rm (e : Eng) (o : oid) {
+  other e o := false
+}
+
+-- A hard remove, or a fresh start after its rm, removes the shared image.
+-- (remove(hard) takes no lock, so any time.)
+action rmi (c : client) {
+  -- rmi -f: Podman first removes every container using the image; Docker only untags it.
+  if ceng c = Podman then
+    if other_on (ceng c) then
+      p11bad := true
+    other (ceng c) O := false
+    named (ceng c) X := false
+  image (ceng c) := false
+}
+
+safety [P11] ¬ p11bad
+
+#gen_spec
+
+-- expect: violates P11
+#model_check { client := Fin 1, cid := Fin 2, oid := Fin 1 } { }
+
+end RmiForce
