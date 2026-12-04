@@ -18,6 +18,8 @@ pub mod env;
 pub mod mcp;
 pub mod runtimes;
 pub mod spawn;
+pub mod trace;
+use trace::{report, Step};
 pub use runtimes::InstallReport;
 use tokio_util::sync::CancellationToken;
 
@@ -991,6 +993,15 @@ fn write_marker_atomically(path: &Path, engine: Engine, id: &str) -> std::io::Re
     std::fs::rename(&tmp, path)
 }
 
+/// The start lock, held while it lives.
+struct StartLock(#[allow(dead_code)] std::fs::File);
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        report(|| Step::LockRelease);
+    }
+}
+
 /// `<marker><suffix>`, the start and session lock files beside the marker.
 fn beside(marker: &Path, suffix: &str) -> PathBuf {
     let mut p = marker.as_os_str().to_owned();
@@ -1432,10 +1443,12 @@ impl Container {
 
     /// Take the start lock: exclusive, across processes, for a whole start
     /// (the model's `lk`). Blocks while another start runs.
-    fn start_lock(&self) -> anyhow::Result<std::fs::File> {
+    fn start_lock(&self) -> anyhow::Result<StartLock> {
         let f = open_lock_file(&beside(&self.profile.marker, ".lock"))?;
+        report(|| Step::LockWait);
         f.lock().map_err(|e| anyhow::anyhow!("taking the start lock: {e}"))?;
-        Ok(f)
+        report(|| Step::LockGot);
+        Ok(StartLock(f))
     }
 
     /// Whether another client holds the session lock: some session is open.
@@ -1443,8 +1456,14 @@ impl Container {
     fn others_in_session(&self) -> anyhow::Result<bool> {
         let f = open_lock_file(&beside(&self.profile.marker, ".session"))?;
         match f.try_lock() {
-            Ok(()) => Ok(false),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Ok(()) => {
+                report(|| Step::Probe(false));
+                Ok(false)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                report(|| Step::Probe(true));
+                Ok(true)
+            }
             Err(std::fs::TryLockError::Error(e)) => anyhow::bail!("checking for other sessions: {e}"),
         }
     }
@@ -1453,11 +1472,13 @@ impl Container {
         let f = open_lock_file(&beside(&self.profile.marker, ".session"))?;
         f.lock_shared().map_err(|e| anyhow::anyhow!("taking the session lock: {e}"))?;
         *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+        report(|| Step::SessionOpen);
         Ok(())
     }
 
     fn close_session(&self) {
         self.session.lock().unwrap_or_else(|e| e.into_inner()).take();
+        report(|| Step::SessionClose);
     }
 
     fn inspect_id(&self) -> anyhow::Result<String> {
@@ -1625,7 +1646,13 @@ impl Container {
         // This client's own session ends here; it opens a new one below.
         self.close_session();
 
-        let saved = if fresh { None } else { read_marker(&self.profile.marker) };
+        let saved = if fresh {
+            None
+        } else {
+            let saved = read_marker(&self.profile.marker);
+            report(|| Step::MarkerRead(saved.clone()));
+            saved
+        };
         let live = self.inspect_id().ok();
         let marker = match &saved {
             None => Marker::Absent,
@@ -1637,7 +1664,9 @@ impl Container {
         };
         let label_ok = marker == Marker::Mine && !self.options_changed();
         let others_in_session = self.others_in_session()?;
-        let decision = urithiru_core::decide(Observation { fresh, marker, label_ok, others_in_session });
+        let observation = Observation { fresh, marker, label_ok, others_in_session };
+        let decision = urithiru_core::decide(observation);
+        report(|| Step::Decide(observation, decision));
 
         match decision {
             Decision::RefuseFresh => anyhow::bail!(
@@ -1672,7 +1701,9 @@ impl Container {
                 if let Some(dc) = self.profile.active_devcontainer() {
                     self.run_lifecycle("postStartCommand", &dc.post_start, progress);
                 }
-                match urithiru_core::after_resume(self.workspace_mount_check()) {
+                let check = self.workspace_mount_check();
+                report(|| Step::MountCheck(check));
+                match urithiru_core::after_resume(check) {
                     AfterResume::Keep => {}
                     AfterResume::KeepUnchecked => {
                         progress("Couldn't check the workspace mount (the engine didn't run the check); keeping the container.");
@@ -1700,6 +1731,7 @@ impl Container {
         self.oom_seen.store(self.read_oom_kills().unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
         let id = self.inspect_id()?;
         write_marker_atomically(&self.profile.marker, self.engine(), &id)?;
+        report(|| Step::MarkerWrite(self.engine(), id.clone()));
         self.open_session()
     }
 
