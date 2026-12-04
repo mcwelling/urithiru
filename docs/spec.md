@@ -300,11 +300,18 @@ Results, all in `scripts/check-veil.sh`:
 - **P5.** `urithiru-core::legacy_removes` decides the legacy removal. Kernel-checked (`legacy_removes_only_this_project`): it removes exactly when `inspect` succeeded and the `/workspace` source is non-empty and equals the project path byte for byte. **A finding:** the driver trimmed all surrounding whitespace from the source, so a legacy container of `/x ` could be removed for project `/x`. It now strips only the template's newline; and it compares bytes, where it compared `Path`s (which also ignore a trailing `/`). The project path is canonical, so a matching legacy mount is still found.
 - **Mutants**, now in `scripts/verify-aeneas.sh`: equality dropped, and a failed inspect ignored (P5); uppercase digits, and a nibble dropped (P6). Each breaks a proof.
 
+**P3 (2026-12-04).** `ProtocolP3` adds to the fixed design what P3 needs: whether each container is running, an engine stop, and the resume's `podman start` as its own step, which can fail; the mount check runs only in a running container. P3 is checked when a start returns `Ok`: the named container is running and mounted, its label is this client's options or another session was open when it decided, and the marker holds it and its engine.
+- **Scope.** Other clients may act during the start: under the start lock none of their actions reach the container. The claim is void if the engine faults after the container was last started (a stop, a lost mount, or a failed exec of the mount check on a running container), since no code can prevent that; the start's own mount check covers faults before it.
+- **Results.** No violation (1 client, 315,640 states; at 2 clients the extra state runs out of 7 GB). Inductive for any number of clients with P1, P2, P4 and P12 (660 goals, SMT-trusted). A witness: a stopped container is started again by a resume. The main model is unchanged, so the refinement still applies.
+- **A finding.** A resume ignored a failed `podman start`. The mount check then couldn't run in the stopped container, read as unchecked, and the start returned `Ok` with the container stopped; `ensure` would "restore" it the same way. The mutant `StartUnchecked` (the old code) breaks P3. The driver now returns the error; the fake-engine test `a_resume_whose_start_fails_is_an_error` fails without the fix.
+- **A finding in the gate.** `check-veil.sh` found unproved goals with the pattern `[^✅]`, which in the container's C locale is a class of bytes; `❌` shares `✅`'s first byte, so a refuted goal passed there (on macOS's UTF-8 locale it worked). It hid one goal of the new invariants, fixed by adding `resume_has_saved`. The gate now compares fixed strings and fails on an error from `#check_invariants`. Rerun with the fix, every earlier result stands: the main model's 456 goals and `ProtocolProjects`' 22 are proved.
+
 **Still to do:**
 - **Refinement:** done for the decisions (2026-12-02). `verification/refinement` proves that the model's `inspect`, mount-check and `leave` steps are exactly what the extracted `decide`, `after_resume` and `leave_removes` decide; eight mutants each break it. The driver's I/O around the decisions is still connected by review (ledger obligations 1–8).
 - **P7 and P10:** fixed (#16, #18), with P8 (#17); the process simulation planned above isn't built.
 - **P11 and engine restarts:** done (2026-12-03); see below.
 - **P5 and P6:** done (2026-12-03); see below.
+- **P3:** done (2026-12-04); see above.
 - **Try reconstructing the SMT proof for the kernel.**
 
 **Expected first results** (as drafted before the model ran), each a phase 3 design change made only after this spec is signed off:
