@@ -1663,7 +1663,10 @@ impl Container {
                 } else {
                     progress("Resuming container...");
                 }
-                let _ = self.run_engine(&["start", &self.name]);
+                // A container that won't start can't be resumed, and the
+                // mount check can't run in it (it would read as unchecked):
+                // return the error rather than Ok with it stopped (P3).
+                self.run_engine(&["start", &self.name])?;
                 self.setup_host_user();
                 self.run_after_start();
                 if let Some(dc) = self.profile.active_devcontainer() {
@@ -2262,6 +2265,8 @@ case "$*" in
   "info --format {{{{.Architecture}}}}") echo "aarch64" ;;
   "info --format {{{{.Host.Arch}}}}") echo "arm64" ;;
   "image inspect "*) [ -f '{dir}/no-images' ] && exit 1 ;;
+  "inspect --format {{{{index .Config.Labels"*) [ -f '{dir}/label' ] && cat '{dir}/label' ;;
+  "start "*) [ -f '{dir}/start-fails' ] && {{ echo "cannot start" >&2; exit 125; }} ;;
   "build "*) cat "$5" >> '{log}' ;;
   "exec "*"mise ls --current --json"*) [ -f '{dir}/mise.json' ] && cat '{dir}/mise.json' ;;
   "exec "*"check "*) [ -f '{dir}/check.out' ] && cat '{dir}/check.out' ;;
@@ -3122,6 +3127,27 @@ exit 0
         });
         assert!(started, "fresh was still refused after the session ended");
         assert!(std::fs::read_to_string(&log).unwrap().contains("rm -f demo-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_whose_start_fails_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = fake_engine(dir.path());
+        let c = Container::new(dir.path(), Profile::new("demo", dir.path().join("marker")))
+            .with_podman(&bin)
+            .with_options(ContainerOptions { run_as: RunAs::Root, ..Default::default() });
+        c.start_or_resume(false, &|_| {}).unwrap();
+        // The container it made, with this client's label: a resume.
+        std::fs::write(dir.path().join("label"), c.container_label(&c.image())).unwrap();
+        std::fs::write(dir.path().join("start-fails"), "").unwrap();
+        std::fs::write(&log, "").unwrap();
+        let r = c.start_or_resume(false, &|_| {});
+        let err = r.err().unwrap_or_else(|| panic!("{}", std::fs::read_to_string(&log).unwrap())).to_string();
+        assert!(err.contains("start failed") && err.contains("cannot start"), "{err}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.lines().any(|l| l.starts_with("start demo-")), "it resumed: {calls}");
+        assert!(!calls.contains("rm -f"), "{calls}");
     }
 
     #[cfg(unix)]
