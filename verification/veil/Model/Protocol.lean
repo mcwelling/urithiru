@@ -1093,3 +1093,347 @@ sat trace [rmi_removes_unused] {
 
 #check_invariants
 end ProtocolProjects
+/-! The fixed design with running containers, stops and the container start (P3): every fix on. -/
+veil module ProtocolP3
+type client
+type cid
+enum PC = {Idle, Read, Inspect, Boot, Resume, Rm, Run, Write, WTrunc, WFill}
+enum Opt = {O1, O2}
+enum Eng = {Podman, Docker}
+
+relation named : Eng → cid → Bool     -- the container holding the name, per engine
+function lbl : cid → Opt              -- its label (the whole definition, abstracted)
+relation mounted : cid → Bool         -- /workspace still mounted
+relation running : cid → Bool         -- the container is running
+relation used : cid → Bool            -- ids ever allocated (A3)
+relation marker : cid → Bool          -- the host marker file
+individual markerEng : Eng            -- the engine it records
+function pc : client → PC
+function opt : client → Opt
+function ceng : client → Eng
+relation fresh : client → Bool
+relation saved : client → cid → Bool
+function savedEng : client → Eng
+relation tmp : client → cid → Bool
+relation session : client → cid → Bool  -- holds the shared session lock
+relation lk : client → Bool              -- holds the start lock
+individual p1bad : Bool                  -- ghost: a session's container was removed (P1)
+individual needless : Bool               -- ghost: a sound, current container was recreated (P4)
+relation adopted : client → Bool         -- ghost: another session was open when it decided (P3)
+relation disturbed : client → Bool       -- ghost: the engine faulted since its container last started (P3)
+individual p3bad : Bool                  -- ghost: a start returned Ok without P3's postcondition
+
+#gen_state
+
+ghost relation others_in_session (c : client) := ∃ d x, d ≠ c ∧ session d x
+ghost relation marker_mine (c : client) := savedEng c = ceng c ∧ ∃ x, saved c x ∧ named (ceng c) x
+ghost relation marker_other (c : client) := savedEng c ≠ ceng c ∧ ∃ x, saved c x
+ghost relation label_ok (c : client) := ∃ x, saved c x ∧ named (ceng c) x ∧ lbl x = opt c
+ghost relation held_by_other (c : client) := ∃ d x, d ≠ c ∧ session d x ∧ named (ceng c) x
+ghost relation taken (e : Eng) := ∃ x, named e x
+ghost relation lock_free := ∀ d, ¬ lk d
+ghost relation saved_mounted (c : client) := ∃ x, saved c x ∧ mounted x
+ghost relation saved_unmounted (c : client) := ∃ x, saved c x ∧ named (ceng c) x ∧ ¬ mounted x
+-- The current marker names this client's live, sound container.
+ghost relation sound_current (c : client) := ∃ x, marker x ∧ markerEng = ceng c ∧ named (ceng c) x ∧ lbl x = opt c ∧ mounted x
+ghost relation saved_running (c : client) := ∃ x, saved c x ∧ running x
+ghost relation has_saved (c : client) := ∃ x, saved c x
+-- P3, about to return Ok: the container it will mark is the named one, running,
+-- mounted, and labelled with this client's options or adopted.
+ghost relation post_ok (c : client) := ∃ x, tmp c x ∧ named (ceng c) x ∧ running x ∧ mounted x ∧ (lbl x = opt c ∨ adopted c)
+
+after_init {
+  named E X := false
+  lbl X := O1
+  mounted X := false
+  used X := false
+  marker X := false
+  markerEng := Podman
+  pc C := Idle
+  opt C := O1
+  ceng C := Podman
+  fresh C := false
+  saved C X := false
+  savedEng C := Podman
+  tmp C X := false
+  session C X := false
+  lk C := false
+  p1bad := false
+  needless := false
+  running X := false
+  adopted C := false
+  disturbed C := false
+  p3bad := false
+}
+
+action start (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  adopted c := false
+  disturbed c := false
+  lk c := true
+  fresh c := false
+  pc c := Read
+}
+
+action start_fresh (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  adopted c := false
+  disturbed c := false
+  lk c := true
+  fresh c := true
+  pc c := Read
+}
+
+action set_opt (c : client) (v : Opt) {
+  require pc c = Idle
+  require ∀ x, ¬ session c x
+  opt c := v
+}
+
+action set_engine (c : client) (v : Eng) {
+  require pc c = Idle
+  require ∀ x, ¬ session c x
+  ceng c := v
+}
+
+action read (c : client) {
+  require pc c = Read
+  if fresh c then
+    saved c X := false
+  else
+    saved c X := marker X
+  savedEng c := markerEng
+  pc c := Inspect
+}
+
+action inspect (c : client) {
+  require pc c = Inspect
+  if others_in_session c then
+    adopted c := true
+  if fresh c then
+    if others_in_session c then
+      pc c := Idle
+      lk c := false
+      fresh c := false
+    else
+      pc c := Rm
+  else
+    if marker_mine c then
+      if label_ok c then
+        pc c := Boot
+      else
+        if others_in_session c then
+          pc c := Boot
+        else
+          pc c := Rm
+    else
+      if marker_other c ∧ others_in_session c then
+        pc c := Idle
+        lk c := false
+        fresh c := false
+      else
+        if others_in_session c then
+          pc c := Idle
+          lk c := false
+          fresh c := false
+        else
+          pc c := Rm
+}
+
+-- podman start on the resumed container.
+action boot_ok (c : client) {
+  require pc c = Boot
+  running X := running X ∨ saved c X
+  disturbed c := false
+  pc c := Resume
+}
+
+action boot_fail (c : client) {
+  require pc c = Boot
+  pc c := Idle
+  lk c := false
+  fresh c := false
+}
+
+-- The mount check after start: mounted, really lost, or the exec failed.
+-- An exec runs only in a running container.
+action mount_ok (c : client) {
+  require pc c = Resume
+  require saved_running c
+  require saved_mounted c
+  pc c := Write
+}
+
+-- A successful check found the mount lost: removing is P1's exception.
+action mount_lost (c : client) {
+  require pc c = Resume
+  require saved_running c
+  require saved_unmounted c
+  named (ceng c) X := false
+  pc c := Run
+}
+
+-- On a running container a failed exec is an engine fault; on a stopped one it always fails.
+action mount_exec_failed (c : client) {
+  require pc c = Resume
+  if saved_running c then
+    disturbed c := true
+  pc c := Write
+}
+
+action rm (c : client) {
+  require pc c = Rm
+  if held_by_other c then
+    p1bad := true
+  if ¬ fresh c ∧ sound_current c then
+    needless := true
+  named (ceng c) X := false
+  pc c := Run
+}
+
+action run_ok (c : client) (x : cid) {
+  require pc c = Run
+  require ¬ taken (ceng c)
+  require ¬ used x
+  named (ceng c) x := true
+  used x := true
+  lbl x := opt c
+  mounted x := true
+  running x := true
+  disturbed c := false
+  pc c := Write
+}
+
+action run_fail (c : client) {
+  require pc c = Run
+  require taken (ceng c)
+  pc c := Idle
+  lk c := false
+  fresh c := false
+}
+
+action write (c : client) {
+  require pc c = Write
+  if taken (ceng c) then
+    tmp c X := named (ceng c) X
+    pc c := WFill
+  else
+    pc c := Idle
+    lk c := false
+    fresh c := false
+}
+
+-- Write the marker, take the shared session lock, release the start lock.
+action wfill (c : client) {
+  require pc c = WFill
+  if ¬ disturbed c ∧ ¬ post_ok c then
+    p3bad := true
+  marker X := tmp c X
+  markerEng := ceng c
+  session c X := tmp c X
+  pc c := Idle
+  lk c := false
+  fresh c := false
+}
+
+-- A client leaves (remove_if_unused): it ends its session and, under the
+-- start lock, removes the container only if no other session is open.
+action leave (c : client) {
+  require pc c = Idle
+  require lock_free
+  session c X := false
+  if ¬ others_in_session c then
+    if held_by_other c then
+      p1bad := true
+    named (ceng c) X := false
+}
+
+action end_session (c : client) {
+  require pc c = Idle
+  session c X := false
+}
+
+-- A client may crash anywhere (A13); the OS releases its locks.
+action crash (c : client) {
+  pc c := Idle
+  session c X := false
+  saved c X := false
+  tmp c X := false
+  lk c := false
+  fresh c := false
+}
+
+-- An engine restart can drop a container's /workspace mount.
+action lose_mount (x : cid) {
+  mounted x := false
+  disturbed C := true
+}
+
+-- An engine restart stops its containers.
+action stop (x : cid) {
+  running x := false
+  disturbed C := true
+}
+
+safety [P1] ¬ p1bad
+safety [P2] session C X ∧ session D Y ∧ ceng C = ceng D ∧ named (ceng C) X ∧ named (ceng D) Y → X = Y
+safety [P3] ¬ p3bad
+safety [P4] ¬ needless
+safety [P12] (∃ x, session C x) ∧ (∃ y, session D y) → ceng C = ceng D
+invariant [one_lock] lk C ∧ lk D → C = D
+invariant [busy_holds_lock] pc C ≠ Idle → lk C
+invariant [sessions_are_idle] session C X → pc C = Idle
+invariant [one_container_per_engine] named E X ∧ named E Y → X = Y
+invariant [named_was_used] named E X → used X
+invariant [one_session_each] session C X ∧ session C Y → X = Y
+invariant [removing_alone] pc C = Rm → (session D X → D = C)
+invariant [session_is_marked] session C X ∧ named (ceng C) X → marker X ∧ markerEng = ceng C
+invariant [one_marker] marker X ∧ marker Y → X = Y
+invariant [saved_matches_marker] (pc C = Inspect ∨ pc C = Boot ∨ pc C = Resume) ∧ saved C X → marker X
+invariant [saved_is_marker] (pc C = Inspect ∨ pc C = Boot ∨ pc C = Resume) ∧ ¬ fresh C ∧ marker X → saved C X
+invariant [saved_engine_is_marker_engine] (pc C = Inspect ∨ pc C = Boot ∨ pc C = Resume) → savedEng C = markerEng
+invariant [session_used] session C X → used X
+invariant [tmp_is_named] pc C = WFill ∧ tmp C X → named (ceng C) X
+invariant [named_is_tmp] pc C = WFill ∧ named (ceng C) X → tmp C X
+invariant [busy_same_engine] (pc C = Boot ∨ pc C = Resume ∨ pc C = Run ∨ pc C = Write ∨ pc C = WFill) ∧ session D X → ceng D = ceng C
+invariant [rm_only_unsound] pc C = Rm ∧ ¬ fresh C → ¬ sound_current C
+invariant [resumed_is_named] (pc C = Boot ∨ pc C = Resume) ∧ saved C X → named (ceng C) X ∧ markerEng = ceng C
+invariant [session_engine_marked] session C X → markerEng = ceng C
+invariant [not_fresh_unless_starting] fresh C → pc C ≠ Idle
+invariant [resume_has_saved] (pc C = Boot ∨ pc C = Resume) → has_saved C
+invariant [resume_label] (pc C = Boot ∨ pc C = Resume) ∧ saved C X → lbl X = opt C ∨ adopted C
+invariant [resume_running] pc C = Resume ∧ ¬ disturbed C ∧ saved C X → running X
+invariant [write_post] pc C = Write ∧ ¬ disturbed C ∧ named (ceng C) X → running X ∧ mounted X ∧ (lbl X = opt C ∨ adopted C)
+invariant [wfill_post] pc C = WFill ∧ ¬ disturbed C → post_ok C
+
+#gen_spec
+
+-- expect: no violation
+#model_check { client := Fin 1, cid := Fin 2 } { }
+
+-- Non-vacuity (P3): a stopped container is started again by a resume, undisturbed.
+sat trace [resume_restarts] {
+  start
+  read
+  inspect
+  rm
+  run_ok
+  write
+  wfill
+  stop
+  start
+  read
+  inspect
+  boot_ok
+  mount_ok
+  write
+  wfill
+  assert (∃ c x, session c x ∧ running x ∧ mounted x ∧ ¬ disturbed c)
+}
+
+#check_invariants
+end ProtocolP3

@@ -26,12 +26,27 @@ The design:
                 session is open
   rmi_plain     removing the shared image (a hard remove, or fresh) uses rmi
                 without -f, which fails while any container uses the image
+  start_checked a resume whose `podman start` fails returns the error instead
+                of going on to the mount check (which can't run on a stopped
+                container, so it reads as "unchecked")
 
 Every start (start_or_resume, and ensure after an engine restart stops the
 container) ends the client's own session under the start lock and starts
 again. An engine restart's other effects are already actions: a lost mount
 (lose_mount) and a failing exec of the mount check (mount_exec_failed); a
-stopped container keeps its id, label and marker.
+stopped container keeps its id, label and marker. Stopping a container
+(stop) is the restart's third effect.
+
+P3 is the postcondition of a start that returns Ok: the container is running
+and mounted, its label is this client's options or another session was open
+when it decided, and the marker holds it. It is claimed unless the engine
+faulted after the container was last started: a stop, a lost mount, or a
+failed exec of the mount check on a running container (the ghost disturbed).
+Other clients may act: under the start lock none of their actions reach it.
+ProtocolP3 adds what P3 needs (running containers, stops, the container
+start, the ghosts) to the fixed design. That state doesn't fit in memory at 2
+clients, so it is model-checked at 1; its invariants, which include P3, are
+checked for any number of clients.
 
 ProtocolProjects adds a second project whose containers share the baked
 image (P11), checked at one client: the only operation that reaches another
@@ -43,7 +58,7 @@ from pathlib import Path
 
 DIR = Path(__file__).resolve().parent.parent / "verification/veil/Model"
 FIXED = dict(lock=True, guard=True, atomic=True, mount_exec=True, fresh_guard=True, adopt=True, engine_marker=True, leave_guard=True,
-             rmi_plain=True, projects=False)
+             rmi_plain=True, start_checked=True, projects=False, p3=False)
 
 PROPS = {
     "P1": "safety [P1] ¬ p1bad",
@@ -53,6 +68,7 @@ PROPS = {
     "P4": "safety [P4] ¬ needless",
     "P12": "safety [P12] (∃ x, session C x) ∧ (∃ y, session D y) → ceng C = ceng D",
     "P11": "safety [P11] ¬ p11bad",
+    "P3": "safety [P3] ¬ p3bad",
 }
 
 # Inductive invariants for the fixed design (beyond the safety properties).
@@ -66,21 +82,32 @@ INVARIANTS = [
     "invariant [removing_alone] pc C = Rm → (session D X → D = C)",
     "invariant [session_is_marked] session C X ∧ named (ceng C) X → marker X ∧ markerEng = ceng C",
     "invariant [one_marker] marker X ∧ marker Y → X = Y",
-    "invariant [saved_matches_marker] (pc C = Inspect ∨ pc C = Resume) ∧ saved C X → marker X",
-    "invariant [saved_is_marker] (pc C = Inspect ∨ pc C = Resume) ∧ ¬ fresh C ∧ marker X → saved C X",
-    "invariant [saved_engine_is_marker_engine] (pc C = Inspect ∨ pc C = Resume) → savedEng C = markerEng",
+    "invariant [saved_matches_marker] (pc C = Inspect ∨ pc C = Boot ∨ pc C = Resume) ∧ saved C X → marker X",
+    "invariant [saved_is_marker] (pc C = Inspect ∨ pc C = Boot ∨ pc C = Resume) ∧ ¬ fresh C ∧ marker X → saved C X",
+    "invariant [saved_engine_is_marker_engine] (pc C = Inspect ∨ pc C = Boot ∨ pc C = Resume) → savedEng C = markerEng",
     "invariant [session_used] session C X → used X",
     "invariant [tmp_is_named] pc C = WFill ∧ tmp C X → named (ceng C) X",
     "invariant [named_is_tmp] pc C = WFill ∧ named (ceng C) X → tmp C X",
-    "invariant [busy_same_engine] (pc C = Resume ∨ pc C = Run ∨ pc C = Write ∨ pc C = WFill) ∧ session D X → ceng D = ceng C",
+    "invariant [busy_same_engine] (pc C = Boot ∨ pc C = Resume ∨ pc C = Run ∨ pc C = Write ∨ pc C = WFill) ∧ session D X → ceng D = ceng C",
     "invariant [rm_only_unsound] pc C = Rm ∧ ¬ fresh C → ¬ sound_current C",
-    "invariant [resumed_is_named] pc C = Resume ∧ saved C X → named (ceng C) X ∧ markerEng = ceng C",
+    "invariant [resumed_is_named] (pc C = Boot ∨ pc C = Resume) ∧ saved C X → named (ceng C) X ∧ markerEng = ceng C",
     "invariant [session_engine_marked] session C X → markerEng = ceng C",
     "invariant [not_fresh_unless_starting] fresh C → pc C ≠ Idle",
 ]
 
+P3_INVARIANTS = [
+    # P3: what a start has established so far, at each step after its decision.
+    "invariant [resume_has_saved] (pc C = Boot ∨ pc C = Resume) → has_saved C",
+    "invariant [resume_label] (pc C = Boot ∨ pc C = Resume) ∧ saved C X → lbl X = opt C ∨ adopted C",
+    "invariant [resume_running] pc C = Resume ∧ ¬ disturbed C ∧ saved C X → running X",
+    "invariant [write_post] pc C = Write ∧ ¬ disturbed C ∧ named (ceng C) X → running X ∧ mounted X ∧ (lbl X = opt C ∨ adopted C)",
+    "invariant [wfill_post] pc C = WFill ∧ ¬ disturbed C → post_ok C",
+]
+
 
 def module(name, f, props, checks, note, invariants=False, witness=False):
+    # With P3, a resume first starts the container (Boot), then checks the mount.
+    RESUME = "Boot" if f["p3"] else "Resume"
     L = []
     w = L.append
     w(f"/-! {note} -/")
@@ -89,13 +116,15 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("type cid")
     if f["projects"]:
         w("type oid                             -- another project's containers")
-    w("enum PC = {Idle, Read, Inspect, Resume, Rm, Run, Write, WTrunc, WFill}")
+    w(f"enum PC = {{Idle, Read, Inspect, {'Boot, ' if f['p3'] else ''}Resume, Rm, Run, Write, WTrunc, WFill}}")
     w("enum Opt = {O1, O2}")
     w("enum Eng = {Podman, Docker}")
     w("")
     w("relation named : Eng → cid → Bool     -- the container holding the name, per engine")
     w("function lbl : cid → Opt              -- its label (the whole definition, abstracted)")
     w("relation mounted : cid → Bool         -- /workspace still mounted")
+    if f["p3"]:
+        w("relation running : cid → Bool         -- the container is running")
     w("relation used : cid → Bool            -- ids ever allocated (A3)")
     w("relation marker : cid → Bool          -- the host marker file")
     w("individual markerEng : Eng            -- the engine it records")
@@ -110,6 +139,10 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("relation lk : client → Bool              -- holds the start lock")
     w("individual p1bad : Bool                  -- ghost: a session's container was removed (P1)")
     w("individual needless : Bool               -- ghost: a sound, current container was recreated (P4)")
+    if f["p3"]:
+        w("relation adopted : client → Bool         -- ghost: another session was open when it decided (P3)")
+        w("relation disturbed : client → Bool       -- ghost: the engine faulted since its container last started (P3)")
+        w("individual p3bad : Bool                  -- ghost: a start returned Ok without P3's postcondition")
     if f["projects"]:
         w("relation other : Eng → oid → Bool        -- another project's containers, from the shared image")
         w("relation image : Eng → Bool              -- the baked image both projects use")
@@ -131,6 +164,12 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("ghost relation saved_unmounted (c : client) := ∃ x, saved c x ∧ named (ceng c) x ∧ ¬ mounted x")
     w("-- The current marker names this client's live, sound container.")
     w("ghost relation sound_current (c : client) := ∃ x, marker x ∧ markerEng = ceng c ∧ named (ceng c) x ∧ lbl x = opt c ∧ mounted x")
+    if f["p3"]:
+        w("ghost relation saved_running (c : client) := ∃ x, saved c x ∧ running x")
+        w("ghost relation has_saved (c : client) := ∃ x, saved c x")
+        w("-- P3, about to return Ok: the container it will mark is the named one, running,")
+        w("-- mounted, and labelled with this client's options or adopted.")
+        w("ghost relation post_ok (c : client) := ∃ x, tmp c x ∧ named (ceng c) x ∧ running x ∧ mounted x ∧ (lbl x = opt c ∨ adopted c)")
     if f["projects"]:
         w("-- rmi without -f succeeds only when no container uses the image.")
         w("ghost relation image_unused (e : Eng) := (∀ x, ¬ named e x) ∧ (∀ o, ¬ other e o)")
@@ -141,6 +180,7 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
               "markerEng := Podman", "pc C := Idle", "opt C := O1", "ceng C := Podman", "fresh C := false",
               "saved C X := false", "savedEng C := Podman", "tmp C X := false", "session C X := false",
               "lk C := false", "p1bad := false", "needless := false"] + (
+              ["running X := false", "adopted C := false", "disturbed C := false", "p3bad := false"] if f["p3"] else []) + (
               ["other E O := false", "image E := false", "p11bad := false"] if f["projects"] else []):
         w(f"  {s}")
     w("}")
@@ -154,6 +194,9 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
         if f["lock"]:
             w("  require lock_free")
         w("  session c X := false")
+        if f["p3"]:
+            w("  adopted c := false")
+            w("  disturbed c := false")
         w("  lk c := true")
         w(f"  fresh c := {'true' if is_fresh else 'false'}")
         w("  pc c := Read")
@@ -194,16 +237,19 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
 
     w("action inspect (c : client) {")
     w("  require pc c = Inspect")
+    if f["p3"]:
+        w("  if others_in_session c then")
+        w("    adopted c := true")
     w("  if fresh c then")
     L.extend(rm_or_fail("    ", f["fresh_guard"]))
     w("  else")
     w("    if marker_mine c then")
     w("      if label_ok c then")
-    w("        pc c := Resume")
+    w(f"        pc c := {RESUME}")
     w("      else")
     if f["adopt"]:
         w("        if others_in_session c then")
-        w("          pc c := Resume")
+        w(f"          pc c := {RESUME}")
         w("        else")
         w("          pc c := Rm")
     else:
@@ -219,9 +265,30 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("}")
     w("")
 
+    if f["p3"]:
+        w("-- podman start on the resumed container.")
+        w("action boot_ok (c : client) {")
+        w("  require pc c = Boot")
+        w("  running X := running X ∨ saved c X")
+        w("  disturbed c := false")
+        w("  pc c := Resume")
+        w("}")
+        w("")
+        w("action boot_fail (c : client) {")
+        w("  require pc c = Boot")
+        if f["start_checked"]:
+            L.extend(fail("  "))
+        else:
+            w("  pc c := Resume  -- the error is ignored")
+        w("}")
+        w("")
     w("-- The mount check after start: mounted, really lost, or the exec failed.")
+    if f["p3"]:
+        w("-- An exec runs only in a running container.")
     w("action mount_ok (c : client) {")
     w("  require pc c = Resume")
+    if f["p3"]:
+        w("  require saved_running c")
     w("  require saved_mounted c")
     w("  pc c := Write")
     w("}")
@@ -229,13 +296,20 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("-- A successful check found the mount lost: removing is P1's exception.")
     w("action mount_lost (c : client) {")
     w("  require pc c = Resume")
+    if f["p3"]:
+        w("  require saved_running c")
     w("  require saved_unmounted c")
     w("  named (ceng c) X := false")
     w("  pc c := Run")
     w("}")
     w("")
+    if f["p3"]:
+        w("-- On a running container a failed exec is an engine fault; on a stopped one it always fails.")
     w("action mount_exec_failed (c : client) {")
     w("  require pc c = Resume")
+    if f["p3"]:
+        w("  if saved_running c then")
+        w("    disturbed c := true")
     w(f"  pc c := {'Write' if f['mount_exec'] else 'Rm'}")
     w("}")
     w("")
@@ -257,6 +331,9 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("  used x := true")
     w("  lbl x := opt c")
     w("  mounted x := true")
+    if f["p3"]:
+        w("  running x := true")
+        w("  disturbed c := false")
     if f["projects"]:
         w("  image (ceng c) := true  -- a cold start builds the image if it's missing")
     w("  pc c := Write")
@@ -287,6 +364,9 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("-- Write the marker, take the shared session lock, release the start lock.")
     w("action wfill (c : client) {")
     w("  require pc c = WFill")
+    if f["p3"]:
+        w("  if ¬ disturbed c ∧ ¬ post_ok c then")
+        w("    p3bad := true")
     w("  marker X := tmp c X")
     w("  markerEng := ceng c")
     w("  session c X := tmp c X")
@@ -331,7 +411,16 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("-- An engine restart can drop a container's /workspace mount.")
     w("action lose_mount (x : cid) {")
     w("  mounted x := false")
+    if f["p3"]:
+        w("  disturbed C := true")
     w("}")
+    if f["p3"]:
+        w("")
+        w("-- An engine restart stops its containers.")
+        w("action stop (x : cid) {")
+        w("  running x := false")
+        w("  disturbed C := true")
+        w("}")
     w("")
     if f["projects"]:
         w("-- The other project starts and removes its own containers (by its own name).")
@@ -365,8 +454,8 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     for p in props:
         w(PROPS[p])
     if invariants is True:
-        for inv in INVARIANTS:
-            w(inv)
+        for inv in INVARIANTS + (P3_INVARIANTS if f["p3"] else []):
+            w(inv if f["p3"] else inv.replace("(pc C = Boot ∨ pc C = Resume)", "pc C = Resume").replace("pc C = Boot ∨ ", ""))
     w("")
     w("#gen_spec")
     w("")
@@ -387,6 +476,15 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
         for a in ["other_run", "other_rm", "rmi"]:
             w(f"  {a}")
         w("  assert (∀ e, ¬ image e)")
+        w("}")
+        w("")
+    elif witness == "p3":
+        w("-- Non-vacuity (P3): a stopped container is started again by a resume, undisturbed.")
+        w("sat trace [resume_restarts] {")
+        for a in ["start", "read", "inspect", "rm", "run_ok", "write", "wfill",
+                  "stop", "start", "read", "inspect", "boot_ok", "mount_ok", "write", "wfill"]:
+            w(f"  {a}")
+        w("  assert (∃ c x, session c x ∧ running x ∧ mounted x ∧ ¬ disturbed c)")
         w("}")
         w("")
     elif witness:
@@ -420,6 +518,8 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
 SMALL = "{ client := Fin 2, cid := Fin 2 }"
 # P11 needs one client of this project; the other project is the environment.
 PROJECTS = "{ client := Fin 1, cid := Fin 2, oid := Fin 1 }"
+# P3's extra state at 2 clients runs out of 7 GB; 1 client, and invariants for any number.
+ONE = "{ client := Fin 1, cid := Fin 2 }"
 
 # One fix off each: must violate the property it protects.
 MUTANTS = [
@@ -432,6 +532,7 @@ MUTANTS = [
     # without it, each breaks its property again.
     ("NoGuardTornMarker", {"guard": False, "atomic": False}, "P1", "No session guard on a stale marker, and a truncating marker write: a crash mid-write loses a session's container."),
     ("NoGuardNoEngineInMarker", {"guard": False, "engine_marker": False}, "P12", "No session guard on a stale marker, and no engine in the marker: two engines hold sessions at once."),
+    ("StartUnchecked", {"p3": True, "start_checked": False}, "P3", "A resume ignores a failed podman start: the mount check can't run, and the start returns Ok with the container stopped (the code before the fix)."),
     ("RmiForce", {"projects": True, "rmi_plain": False}, "P11", "rmi -f on the shared image: on Podman it removes another project's containers (the code before the fix)."),
 ]
 
@@ -465,8 +566,14 @@ def main():
         "Two projects sharing the baked image (P11): every fix on.",
         invariants=[], witness="projects",
     )
-    (DIR / "Protocol.lean").write_text("\n".join(head) + proto + "\n".join(optional) + projects)
-    size = lambda off: PROJECTS if off.get("projects") else SMALL
+    p3 = module(
+        "ProtocolP3", dict(FIXED, p3=True), ["P1", "P2", "P3", "P4", "P12"],
+        [("no violation", ONE)],
+        "The fixed design with running containers, stops and the container start (P3): every fix on.",
+        invariants=True, witness="p3",
+    )
+    (DIR / "Protocol.lean").write_text("\n".join(head) + proto + "\n".join(optional) + projects + p3)
+    size = lambda off: PROJECTS if off.get("projects") else ONE if off.get("p3") else SMALL
     muts = [module(n, dict(FIXED, **off), [prop], [(f"violates {prop}", size(off))], note) for n, off, prop, note in MUTANTS]
     (DIR / "Mutants.lean").write_text("\n".join(head) + "\n".join(muts))
     print(f"wrote Protocol.lean and Mutants.lean ({len(MUTANTS)} mutants)")
