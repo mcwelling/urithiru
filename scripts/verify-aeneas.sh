@@ -28,4 +28,28 @@ for n, a in bad:
 print(f"{len(found)} theorems, standard axioms only" if not bad else "")
 sys.exit(1 if bad else 0)
 PY
+
+# Mutants: each breaks a property the proofs state, so a proof must fail.
+GEN=$ROOT/verification/aeneas/Core/Generated.lean
+cp $GEN $ROOT/target/Generated.lean.orig
+trap 'cp $ROOT/target/Generated.lean.orig $GEN' EXIT
+mutants=(
+  'legacy removes any project (P5)|else core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 source project|else ok true'
+  'legacy removes after a failed inspect (P5)|if inspected|if true'
+  'uppercase hex digits (P6)|97#u8 + i|65#u8 + i'
+  'a nibble is dropped from the name (P6)|let i24 ← hex_digit i23|let i24 ← hex_digit i21'
+)
+for m in $mutants; do
+  name=${m%%|*}; rest=${m#*|}; from=${rest%%|*}; to=${rest#*|}
+  cp $ROOT/target/Generated.lean.orig $GEN
+  python3 -c 'import sys; p,f,t=sys.argv[1:]; s=open(p).read(); assert f in s, f; open(p,"w").write(s.replace(f,t,1))' $GEN "$from" "$to"
+  if lake build > $ROOT/target/aeneas-mutant.log 2>&1; then
+    print -u2 "mutant survived: $name"; exit 1
+  fi
+  grep -q '^error: Core/Proofs.lean' $ROOT/target/aeneas-mutant.log ||
+    { print -u2 "mutant broke the build, not a proof: $name; see target/aeneas-mutant.log"; exit 1; }
+  print "mutant killed: $name"
+done
+cp $ROOT/target/Generated.lean.orig $GEN
+lake build > /dev/null 2>&1
 print "aeneas gate: ok"
