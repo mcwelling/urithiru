@@ -64,10 +64,10 @@ There is one exception. The other client started the container and then found `/
 When concurrent `start_or_resume` and `ensure` calls by clients of a project all return `Ok`, and none passed `fresh`, they all name the same container id. After they return, the marker holds that id.
 
 #### P3. Postcondition of a successful start (V, S, R)
-When `start_or_resume` or `ensure` returns `Ok` and no other client acts in between:
+When `start_or_resume` or `ensure` returns `Ok`, and since the start last started the container the engine hasn't stopped it, lost its mount, or failed to run the mount check in it (other clients may act meanwhile):
 - the container named `name` is running;
 - `/workspace` is mounted from `project_dir`;
-- its options label equals this client's options or, when another session was already open, that session's options (see P12);
+- its options label equals this client's options or, when another session was already open as it decided, the label the container already had (see P12);
 - the marker holds its id and its engine.
 
 #### P4. Resume, don't recreate (V, A, S)
