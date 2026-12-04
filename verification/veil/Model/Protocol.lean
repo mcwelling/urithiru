@@ -1137,6 +1137,7 @@ ghost relation saved_unmounted (c : client) := ∃ x, saved c x ∧ named (ceng 
 -- The current marker names this client's live, sound container.
 ghost relation sound_current (c : client) := ∃ x, marker x ∧ markerEng = ceng c ∧ named (ceng c) x ∧ lbl x = opt c ∧ mounted x
 ghost relation saved_running (c : client) := ∃ x, saved c x ∧ running x
+ghost relation has_saved (c : client) := ∃ x, saved c x
 -- P3, about to return Ok: the container it will mark is the named one, running,
 -- mounted, and labelled with this client's options or adopted.
 ghost relation post_ok (c : client) := ∃ x, tmp c x ∧ named (ceng c) x ∧ running x ∧ mounted x ∧ (lbl x = opt c ∨ adopted c)
@@ -1403,6 +1404,7 @@ invariant [rm_only_unsound] pc C = Rm ∧ ¬ fresh C → ¬ sound_current C
 invariant [resumed_is_named] (pc C = Boot ∨ pc C = Resume) ∧ saved C X → named (ceng C) X ∧ markerEng = ceng C
 invariant [session_engine_marked] session C X → markerEng = ceng C
 invariant [not_fresh_unless_starting] fresh C → pc C ≠ Idle
+invariant [resume_has_saved] (pc C = Boot ∨ pc C = Resume) → has_saved C
 invariant [resume_label] (pc C = Boot ∨ pc C = Resume) ∧ saved C X → lbl X = opt C ∨ adopted C
 invariant [resume_running] pc C = Resume ∧ ¬ disturbed C ∧ saved C X → running X
 invariant [write_post] pc C = Write ∧ ¬ disturbed C ∧ named (ceng C) X → running X ∧ mounted X ∧ (lbl X = opt C ∨ adopted C)

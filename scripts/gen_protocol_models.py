@@ -97,6 +97,7 @@ INVARIANTS = [
 
 P3_INVARIANTS = [
     # P3: what a start has established so far, at each step after its decision.
+    "invariant [resume_has_saved] (pc C = Boot ∨ pc C = Resume) → has_saved C",
     "invariant [resume_label] (pc C = Boot ∨ pc C = Resume) ∧ saved C X → lbl X = opt C ∨ adopted C",
     "invariant [resume_running] pc C = Resume ∧ ¬ disturbed C ∧ saved C X → running X",
     "invariant [write_post] pc C = Write ∧ ¬ disturbed C ∧ named (ceng C) X → running X ∧ mounted X ∧ (lbl X = opt C ∨ adopted C)",
@@ -165,6 +166,7 @@ def module(name, f, props, checks, note, invariants=False, witness=False):
     w("ghost relation sound_current (c : client) := ∃ x, marker x ∧ markerEng = ceng c ∧ named (ceng c) x ∧ lbl x = opt c ∧ mounted x")
     if f["p3"]:
         w("ghost relation saved_running (c : client) := ∃ x, saved c x ∧ running x")
+        w("ghost relation has_saved (c : client) := ∃ x, saved c x")
         w("-- P3, about to return Ok: the container it will mark is the named one, running,")
         w("-- mounted, and labelled with this client's options or adopted.")
         w("ghost relation post_ok (c : client) := ∃ x, tmp c x ∧ named (ceng c) x ∧ running x ∧ mounted x ∧ (lbl x = opt c ∨ adopted c)")

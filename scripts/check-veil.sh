@@ -22,10 +22,18 @@ fi
 python3 $ROOT/scripts/veil_expect.py $LOG Model/Current.lean Model/Protocol.lean Model/Mutants.lean || exit 1
 # The invariants must be proved. Under #check_invariants each goal reads
 # "name ... ✅"; anything else (❌ refuted, 💥 the solver threw, ❓ unknown)
-# leaves it unproved, and Veil also reports "could not be discharged".
-# (The mutants' expected "❌ Violation" lines have no "...".)
-if grep -qE '\.\.\. [^✅]' $LOG || grep -q 'could not be discharged' $LOG; then
-  print -u2 "an invariant isn't proved; see $LOG"; grep -E '\.\.\. [^✅]|could not be discharged' $LOG | head -5 >&2; exit 1
+# leaves it unproved, and Veil also reports "could not be discharged" or an
+# error on the #check_invariants line. (The mutants' expected "❌ Violation"
+# lines have no "...".) Fixed strings, not a class like [^✅]: in a C locale
+# that matches bytes, and ❌ shares ✅'s first byte, so a refuted goal slipped
+# through.
+unproved() {
+  grep -F '... ' $LOG | grep -vF '... ✅'
+  grep -F 'could not be discharged' $LOG
+  grep -E '^error: .*must establish the invariant' $LOG
+}
+if [[ -n "$(unproved)" ]]; then
+  print -u2 "an invariant isn't proved; see $LOG"; unproved | head -5 >&2; exit 1
 fi
 grep -o 'Trusting SMT solver for [0-9]* goals' $LOG | sed 's/^/note: /'
 

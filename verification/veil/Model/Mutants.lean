@@ -1732,6 +1732,7 @@ ghost relation saved_unmounted (c : client) := ∃ x, saved c x ∧ named (ceng 
 -- The current marker names this client's live, sound container.
 ghost relation sound_current (c : client) := ∃ x, marker x ∧ markerEng = ceng c ∧ named (ceng c) x ∧ lbl x = opt c ∧ mounted x
 ghost relation saved_running (c : client) := ∃ x, saved c x ∧ running x
+ghost relation has_saved (c : client) := ∃ x, saved c x
 -- P3, about to return Ok: the container it will mark is the named one, running,
 -- mounted, and labelled with this client's options or adopted.
 ghost relation post_ok (c : client) := ∃ x, tmp c x ∧ named (ceng c) x ∧ running x ∧ mounted x ∧ (lbl x = opt c ∨ adopted c)
