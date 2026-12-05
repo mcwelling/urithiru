@@ -2458,9 +2458,9 @@ exit 0
         // Long enough to outlive a slow scan on a busy machine (CI took 40 s).
         let mut other = Command::new("sleep").arg("600").env(EXEC_TAG, "someone-else").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        let st = run_scan(&script(&tag));
+        let st = run_scan(&script(&tag), Duration::from_secs(300));
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
-        let st = st.expect("the scan was still running after 60 s");
+        let st = st.expect("the scan was still running after 300 s");
         assert!(st.success(), "{st}");
         let status = tagged.wait().unwrap();
         assert!(!status.success(), "the tagged process should have been killed");
@@ -2579,7 +2579,7 @@ exit 0
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        let st = run_scan(&script(&tag));
+        let st = run_scan(&script(&tag), Duration::from_secs(300));
         let _ = forker.wait();
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
         let left = tagged(&tag);
@@ -2587,17 +2587,19 @@ exit 0
             // SAFETY: a signal to a pid this test's own command started.
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
-        let st = st.expect("the scan was still running after 60 s");
+        let st = st.expect("the scan was still running after 300 s");
         assert!(st.success(), "{st}");
         assert!(left.is_empty(), "tagged processes survived the cleanup: {left:?}");
     }
 
-    /// Runs a cleanup script, killing it if it's still running after 60 s:
-    /// a scan that can't keep up would otherwise run on and hang the test.
+    /// Runs a cleanup script, killing it if it's still running after
+    /// `limit`: a scan that can't keep up would otherwise run on and hang the
+    /// test. It's not a speed test: on a busy CI runner the shell scan has
+    /// taken over 60 s against a loop that forks without pause.
     #[cfg(target_os = "linux")]
-    fn run_scan(script: &str) -> Option<std::process::ExitStatus> {
+    fn run_scan(script: &str, limit: Duration) -> Option<std::process::ExitStatus> {
         let mut scan = std::process::Command::new("/bin/sh").args(["-c", script]).spawn().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + limit;
         loop {
             if let Some(st) = scan.try_wait().unwrap() {
                 return Some(st);
@@ -2653,7 +2655,7 @@ exit 0
         let mut child = Command::new("setsid").args(["bash", "-c", bomb]).env(EXEC_TAG, &tag).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(1000));
         let before = tagged_pids(&tag).len();
-        let st = run_scan(&script(&tag));
+        let st = run_scan(&script(&tag), Duration::from_secs(60));
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
         let left = tagged_pids(&tag);
         // Whatever the scan left, stop and then kill it here.
@@ -2700,9 +2702,9 @@ exit 0
         // SAFETY: a signal to this test's own child.
         unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) };
         std::thread::sleep(Duration::from_millis(100));
-        let st = run_scan(&script(&tag));
+        let st = run_scan(&script(&tag), Duration::from_secs(300));
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
-        let st = st.expect("the scan was still running after 60 s");
+        let st = st.expect("the scan was still running after 300 s");
         assert!(st.success(), "{st}");
         let status = child.wait().unwrap();
         assert!(!status.success(), "the stopped process should have been killed");
