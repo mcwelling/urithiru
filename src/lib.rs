@@ -2451,11 +2451,12 @@ exit 0
         use std::process::Command;
         let tag = new_exec_tag();
         let mut tagged = Command::new("setsid")
-            .args(["sleep", "30"])
+            .args(["sleep", "600"])
             .env(EXEC_TAG, &tag)
             .spawn()
             .unwrap();
-        let mut other = Command::new("sleep").arg("30").env(EXEC_TAG, "someone-else").spawn().unwrap();
+        // Long enough to outlive a slow scan on a busy machine (CI took 40 s).
+        let mut other = Command::new("sleep").arg("600").env(EXEC_TAG, "someone-else").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let st = run_scan(&script(&tag));
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
@@ -2463,8 +2464,10 @@ exit 0
         assert!(st.success(), "{st}");
         let status = tagged.wait().unwrap();
         assert!(!status.success(), "the tagged process should have been killed");
-        assert!(other.try_wait().unwrap().is_none(), "the untagged one should still run");
+        let other_status = other.try_wait().unwrap();
         let _ = other.kill();
+        let _ = other.wait();
+        assert!(other_status.is_none(), "the untagged one should still run, but it ended: {other_status:?}");
     }
 
     #[cfg(target_os = "linux")]
@@ -2693,7 +2696,7 @@ exit 0
     fn a_stopped_process_is_killed(script: fn(&str) -> String) {
         use std::process::Command;
         let tag = new_exec_tag();
-        let mut child = Command::new("sleep").arg("30").env(EXEC_TAG, &tag).spawn().unwrap();
+        let mut child = Command::new("sleep").arg("600").env(EXEC_TAG, &tag).spawn().unwrap();
         // SAFETY: a signal to this test's own child.
         unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) };
         std::thread::sleep(Duration::from_millis(100));
