@@ -18,6 +18,8 @@ pub mod env;
 pub mod mcp;
 pub mod runtimes;
 pub mod spawn;
+pub mod trace;
+use trace::{report, Step};
 pub use runtimes::InstallReport;
 use tokio_util::sync::CancellationToken;
 
@@ -689,11 +691,18 @@ fn take_oom_line(stderr: &mut String, tag: &str) -> (Option<u64>, Option<u64>) {
 /// the podman client both miss.
 ///
 /// It first leaves a tombstone, so a command the engine hasn't started yet
-/// never runs (see [`exec_wrapper`]). Then it scans `/proc` until a pass
-/// finds nothing: a process forked during a pass, after the list of pids was
-/// read, is found by the next one. A process the kernel can't kill at once
-/// (stuck in the kernel) would keep every pass busy, so passes stop at 1,000;
-/// the caller stops waiting after 10 s either way. Tombstones older than an
+/// never runs (see [`exec_wrapper`]). Then it stops the command's
+/// processes before killing them: it scans `/proc`, sending SIGSTOP to each
+/// tagged process not already stopped, until a pass finds none running (a
+/// process forked during a pass, after the list of pids was read, is found
+/// by the next one); then it scans again, sending SIGKILL, until a pass
+/// finds none. A stopped process can't fork and keeps its pid, so a command
+/// whose every process forks (a fork bomb) can't outrun the scan, as it can
+/// a scan that kills at once and frees pids to fork into; under the
+/// container's pids limit it runs out of pids (`tests/proc_sim.rs`). A
+/// process the kernel can't stop or kill at once (stuck in the kernel)
+/// would keep every pass busy, so each phase stops at 1,000 passes; the
+/// caller stops waiting after 10 s either way. Tombstones older than an
 /// hour are removed.
 ///
 /// The scan kills through a pidfd when the container has a python3 that can
@@ -710,8 +719,10 @@ fn kill_tagged_script(tag: &str) -> String {
     )
 }
 
-/// The scan in Python, killing through a pidfd. It opens a pidfd for each
-/// pid first and only then reads the pid's environment. A signal sent
+/// The scan in Python, signalling through a pidfd: first SIGSTOP to each
+/// tagged process until none is running, then SIGKILL to each until none
+/// is left. It opens a pidfd for each pid first and only then reads the
+/// pid's environment (and, to stop it, its state). A signal sent
 /// through the pidfd reaches its process only while that process is alive,
 /// and then the environment read before it was that process's own: so only
 /// a tagged process is ever killed, even if its pid is freed and reused
@@ -724,7 +735,8 @@ try:
 except (AttributeError, OSError):
     sys.exit(3)
 want = sys.argv[1].encode()
-for _ in range(1000):
+
+def scan(sig):
     found = False
     for name in os.listdir("/proc"):
         if not name.isdigit():
@@ -735,15 +747,24 @@ for _ in range(1000):
             continue
         try:
             with open("/proc/" + name + "/environ", "rb") as f:
-                if want in f.read().split(b"\0"):
-                    found = True
-                    send(fd, signal.SIGKILL)
-        except OSError:
+                if want not in f.read().split(b"\0"):
+                    continue
+            if sig == signal.SIGSTOP:
+                with open("/proc/" + name + "/stat", "rb") as f:
+                    if f.read().rsplit(b")", 1)[1].split()[0] in (b"T", b"t"):
+                        continue
+            found = True
+            send(fd, sig)
+        except (OSError, IndexError):
             pass
         finally:
             os.close(fd)
-    if not found:
-        break
+    return found
+
+for sig in (signal.SIGSTOP, signal.SIGKILL):
+    for _ in range(1000):
+        if not scan(sig):
+            break
 "#;
 
 fn pidfd_scan(tag: &str) -> String {
@@ -757,18 +778,21 @@ fn pidfd_scan(tag: &str) -> String {
 /// rule it out (A10).
 fn shell_scan(tag: &str) -> String {
     format!(
-        "start_of() {{ st=; read -r s 2>/dev/null < \"/proc/$1/stat\" || return 1; \
-           s=${{s##*) }}; set -- $s; st=${{20}}; [ -n \"$st\" ]; }}; \
-         found=1; passes=0; \
-         while [ $found = 1 ] && [ $passes -lt 1000 ]; do \
-           found=0; passes=$((passes + 1)); \
-           for d in /proc/[0-9]*; do \
-             p=${{d#/proc/}}; \
-             start_of \"$p\" || continue; a=$st; \
-             if tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null | grep -qxF '{EXEC_TAG}={tag}'; then \
-               found=1; \
-               start_of \"$p\" && [ \"$st\" = \"$a\" ] && kill -KILL \"$p\" 2>/dev/null; \
-             fi; \
+        "start_of() {{ st=; state=; read -r s 2>/dev/null < \"/proc/$1/stat\" || return 1; \
+           s=${{s##*) }}; set -- $s; state=$1; st=${{20}}; [ -n \"$st\" ]; }}; \
+         for sig in STOP KILL; do \
+           found=1; passes=0; \
+           while [ $found = 1 ] && [ $passes -lt 1000 ]; do \
+             found=0; passes=$((passes + 1)); \
+             for d in /proc/[0-9]*; do \
+               p=${{d#/proc/}}; \
+               start_of \"$p\" || continue; a=$st; \
+               if tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null | grep -qxF '{EXEC_TAG}={tag}'; then \
+                 if [ $sig = STOP ]; then case $state in T|t) continue ;; esac; fi; \
+                 found=1; \
+                 start_of \"$p\" && [ \"$st\" = \"$a\" ] && kill -$sig \"$p\" 2>/dev/null; \
+               fi; \
+             done; \
            done; \
          done"
     )
@@ -989,6 +1013,15 @@ fn write_marker_atomically(path: &Path, engine: Engine, id: &str) -> std::io::Re
     ));
     std::fs::write(&tmp, format!("{engine} {id}\n"))?;
     std::fs::rename(&tmp, path)
+}
+
+/// The start lock, held while it lives.
+struct StartLock(#[allow(dead_code)] std::fs::File);
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        report(|| Step::LockRelease);
+    }
 }
 
 /// `<marker><suffix>`, the start and session lock files beside the marker.
@@ -1432,10 +1465,12 @@ impl Container {
 
     /// Take the start lock: exclusive, across processes, for a whole start
     /// (the model's `lk`). Blocks while another start runs.
-    fn start_lock(&self) -> anyhow::Result<std::fs::File> {
+    fn start_lock(&self) -> anyhow::Result<StartLock> {
         let f = open_lock_file(&beside(&self.profile.marker, ".lock"))?;
+        report(|| Step::LockWait);
         f.lock().map_err(|e| anyhow::anyhow!("taking the start lock: {e}"))?;
-        Ok(f)
+        report(|| Step::LockGot);
+        Ok(StartLock(f))
     }
 
     /// Whether another client holds the session lock: some session is open.
@@ -1443,8 +1478,14 @@ impl Container {
     fn others_in_session(&self) -> anyhow::Result<bool> {
         let f = open_lock_file(&beside(&self.profile.marker, ".session"))?;
         match f.try_lock() {
-            Ok(()) => Ok(false),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Ok(()) => {
+                report(|| Step::Probe(false));
+                Ok(false)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                report(|| Step::Probe(true));
+                Ok(true)
+            }
             Err(std::fs::TryLockError::Error(e)) => anyhow::bail!("checking for other sessions: {e}"),
         }
     }
@@ -1453,11 +1494,13 @@ impl Container {
         let f = open_lock_file(&beside(&self.profile.marker, ".session"))?;
         f.lock_shared().map_err(|e| anyhow::anyhow!("taking the session lock: {e}"))?;
         *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+        report(|| Step::SessionOpen);
         Ok(())
     }
 
     fn close_session(&self) {
         self.session.lock().unwrap_or_else(|e| e.into_inner()).take();
+        report(|| Step::SessionClose);
     }
 
     fn inspect_id(&self) -> anyhow::Result<String> {
@@ -1625,7 +1668,13 @@ impl Container {
         // This client's own session ends here; it opens a new one below.
         self.close_session();
 
-        let saved = if fresh { None } else { read_marker(&self.profile.marker) };
+        let saved = if fresh {
+            None
+        } else {
+            let saved = read_marker(&self.profile.marker);
+            report(|| Step::MarkerRead(saved.clone()));
+            saved
+        };
         let live = self.inspect_id().ok();
         let marker = match &saved {
             None => Marker::Absent,
@@ -1637,7 +1686,9 @@ impl Container {
         };
         let label_ok = marker == Marker::Mine && !self.options_changed();
         let others_in_session = self.others_in_session()?;
-        let decision = urithiru_core::decide(Observation { fresh, marker, label_ok, others_in_session });
+        let observation = Observation { fresh, marker, label_ok, others_in_session };
+        let decision = urithiru_core::decide(observation);
+        report(|| Step::Decide(observation, decision));
 
         match decision {
             Decision::RefuseFresh => anyhow::bail!(
@@ -1672,7 +1723,9 @@ impl Container {
                 if let Some(dc) = self.profile.active_devcontainer() {
                     self.run_lifecycle("postStartCommand", &dc.post_start, progress);
                 }
-                match urithiru_core::after_resume(self.workspace_mount_check()) {
+                let check = self.workspace_mount_check();
+                report(|| Step::MountCheck(check));
+                match urithiru_core::after_resume(check) {
                     AfterResume::Keep => {}
                     AfterResume::KeepUnchecked => {
                         progress("Couldn't check the workspace mount (the engine didn't run the check); keeping the container.");
@@ -1700,6 +1753,7 @@ impl Container {
         self.oom_seen.store(self.read_oom_kills().unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
         let id = self.inspect_id()?;
         write_marker_atomically(&self.profile.marker, self.engine(), &id)?;
+        report(|| Step::MarkerWrite(self.engine(), id.clone()));
         self.open_session()
     }
 
@@ -2403,8 +2457,9 @@ exit 0
             .unwrap();
         let mut other = Command::new("sleep").arg("30").env(EXEC_TAG, "someone-else").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        let st = Command::new("/bin/sh").args(["-c", &script(&tag)]).status().unwrap();
+        let st = run_scan(&script(&tag));
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
+        let st = st.expect("the scan was still running after 60 s");
         assert!(st.success(), "{st}");
         let status = tagged.wait().unwrap();
         assert!(!status.success(), "the tagged process should have been killed");
@@ -2521,7 +2576,7 @@ exit 0
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        let st = Command::new("/bin/sh").args(["-c", &script(&tag)]).status().unwrap();
+        let st = run_scan(&script(&tag));
         let _ = forker.wait();
         let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
         let left = tagged(&tag);
@@ -2529,8 +2584,137 @@ exit 0
             // SAFETY: a signal to a pid this test's own command started.
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
+        let st = st.expect("the scan was still running after 60 s");
         assert!(st.success(), "{st}");
         assert!(left.is_empty(), "tagged processes survived the cleanup: {left:?}");
+    }
+
+    /// Runs a cleanup script, killing it if it's still running after 60 s:
+    /// a scan that can't keep up would otherwise run on and hang the test.
+    #[cfg(target_os = "linux")]
+    fn run_scan(script: &str) -> Option<std::process::ExitStatus> {
+        let mut scan = std::process::Command::new("/bin/sh").args(["-c", script]).spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(st) = scan.try_wait().unwrap() {
+                return Some(st);
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = scan.kill();
+                let _ = scan.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The pids of live processes tagged `tag`.
+    #[cfg(target_os = "linux")]
+    fn tagged_pids(tag: &str) -> Vec<i32> {
+        let want = format!("{EXEC_TAG}={tag}");
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+                let env = std::fs::read(e.path().join("environ")).ok()?;
+                env.split(|b| *b == 0).any(|v| v == want.as_bytes()).then_some(pid)
+            })
+            .collect()
+    }
+
+    /// P7: a fork bomb, every process of which forks without end, is
+    /// cleared: stopped processes can't fork. Bounded by a process limit
+    /// (bash's `ulimit -u`, a little above this user's processes); root
+    /// ignores that limit, so it's skipped as root. A scan that kills at once
+    /// loses to it: each kill frees a slot the bomb refills
+    /// (`tests/proc_sim.rs`).
+    ///
+    /// The tests that call this are ignored: `ulimit -u` caps the whole
+    /// user, so while the bomb runs nothing else of that user can fork. On a
+    /// CI runner that's the runner itself, and one run lost its runner.
+    /// `scripts/fork-bomb-tests.sh` runs them in a container with a pids
+    /// limit, as their own user.
+    #[cfg(target_os = "linux")]
+    fn a_fork_bomb_is_cleared(script: fn(&str) -> String) {
+        use std::process::Command;
+        // SAFETY: getuid has no preconditions.
+        if unsafe { libc::getuid() } == 0 {
+            eprintln!("skipped as root: the process limit wouldn't hold the bomb");
+            return;
+        }
+        let tag = new_exec_tag();
+        let bomb = "n=0; for d in /proc/[0-9]*; do [ -O \"$d\" ] && n=$((n + 1)); done; \
+                    ulimit -u $((n + 300)); \
+                    exec python3 -c 'import os\nwhile True:\n    try: os.fork()\n    except OSError: pass'";
+        let mut child = Command::new("setsid").args(["bash", "-c", bomb]).env(EXEC_TAG, &tag).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        let before = tagged_pids(&tag).len();
+        let st = run_scan(&script(&tag));
+        let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
+        let left = tagged_pids(&tag);
+        // Whatever the scan left, stop and then kill it here.
+        for sig in [libc::SIGSTOP, libc::SIGKILL] {
+            for _ in 0..100 {
+                let pids = tagged_pids(&tag);
+                if pids.is_empty() {
+                    break;
+                }
+                for pid in pids {
+                    // SAFETY: a signal to a pid this test's own command started.
+                    unsafe { libc::kill(pid, sig) };
+                }
+            }
+        }
+        let _ = child.wait();
+        let st = st.expect("the scan was still running after 60 s");
+        assert!(st.success(), "{st}");
+        assert!(before > 50, "the bomb should have grown: {before} processes");
+        assert!(left.is_empty(), "{} of the bomb's processes survived the cleanup (it had {before})", left.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a real fork bomb: run with scripts/fork-bomb-tests.sh"]
+    fn the_pidfd_scan_clears_a_fork_bomb() {
+        a_fork_bomb_is_cleared(pidfd_scan);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a real fork bomb: run with scripts/fork-bomb-tests.sh"]
+    fn the_shell_scan_clears_a_fork_bomb() {
+        a_fork_bomb_is_cleared(shell_scan);
+    }
+
+    /// A tagged process that was already stopped (job control, a debugger)
+    /// is killed too: the stop phase passes over it, the kill phase doesn't.
+    #[cfg(target_os = "linux")]
+    fn a_stopped_process_is_killed(script: fn(&str) -> String) {
+        use std::process::Command;
+        let tag = new_exec_tag();
+        let mut child = Command::new("sleep").arg("30").env(EXEC_TAG, &tag).spawn().unwrap();
+        // SAFETY: a signal to this test's own child.
+        unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) };
+        std::thread::sleep(Duration::from_millis(100));
+        let st = run_scan(&script(&tag));
+        let _ = std::fs::remove_file(format!("{TOMBSTONE_PREFIX}{tag}"));
+        let st = st.expect("the scan was still running after 60 s");
+        assert!(st.success(), "{st}");
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "the stopped process should have been killed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pidfd_scan_kills_a_stopped_process() {
+        a_stopped_process_is_killed(pidfd_scan);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shell_scan_kills_a_stopped_process() {
+        a_stopped_process_is_killed(shell_scan);
     }
 
     #[cfg(target_os = "linux")]
@@ -2555,7 +2739,8 @@ exit 0
     fn kill_script_matches_only_its_own_tag() {
         let s = kill_tagged_script("123-4-5");
         assert!(s.contains("grep -qxF 'URITHIRU_EXEC=123-4-5'"));
-        assert!(s.contains("kill -KILL"));
+        assert!(s.contains("for sig in STOP KILL") && s.contains("kill -$sig"), "the shell scan stops, then kills: {s}");
+        assert!(s.contains("signal.SIGSTOP, signal.SIGKILL"), "the pidfd scan stops, then kills: {s}");
         assert!(s.contains(" 'URITHIRU_EXEC=123-4-5' 2>/dev/null || {"), "the pidfd scan gets the tag: {s}");
         let parses = std::process::Command::new("/bin/sh").args(["-n", "-c", &s]).status().unwrap();
         assert!(parses.success(), "the script doesn't parse: {s}");
