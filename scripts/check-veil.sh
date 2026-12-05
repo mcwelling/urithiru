@@ -35,7 +35,12 @@ unproved() {
 if [[ -n "$(unproved)" ]]; then
   print -u2 "an invariant isn't proved; see $LOG"; unproved | head -5 >&2; exit 1
 fi
-grep -o 'Trusting SMT solver for [0-9]* goals' $LOG | sed 's/^/note: /'
+# The invariants' SMT proofs are rebuilt in Lean (veil.smt.trust false, set by
+# the generator), so cvc5 isn't trusted for them; Veil warns of any it trusts.
+if grep -q 'Trusting SMT solver' $LOG; then
+  print -u2 "an invariant's SMT proof wasn't rebuilt in Lean; see $LOG"
+  grep 'Trusting SMT solver' $LOG | head -5 >&2; exit 1
+fi
 
 grep -q 'No satisfying trace' $LOG && { print -u2 "a non-vacuity witness failed; see $LOG"; exit 1; }
 print "veil gate: ok"
