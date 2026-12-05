@@ -12,6 +12,10 @@ categories = ["development-tools"]
 [workspace]
 members = ["crates/urithiru-core"]
 
+[[test]]
+name = "sim"
+harness = false
+
 [dependencies]
 urithiru-core = { path = "crates/urithiru-core", version = "0.1.0" }
 anyhow = "1"

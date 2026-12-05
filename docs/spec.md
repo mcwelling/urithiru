@@ -1,6 +1,8 @@
 # Spec: Urithiru container lifecycle and exec
 
-Status: **Revision 5. Sections 1 and 2 signed off by the owner on 2026-12-01; P12's wording broadened and re-signed on 2026-12-02; A17 added and signed off on 2026-12-02; revision 5 signed off on 2026-12-02.** Changes to sections 1 or 2 need a new sign-off, recorded here.
+Status: **Revision 6. Sections 1 and 2 signed off by the owner on 2026-12-01; P12's wording broadened and re-signed on 2026-12-02; A17 added and signed off on 2026-12-02; revision 5 signed off on 2026-12-02; revision 6 signed off on 2026-12-05.** Changes to sections 1 or 2 need a new sign-off, recorded here.
+
+Revision 6 (2026-12-05), signed off by the owner: P7's note now describes the stop-first cleanup, which the process simulation found a fork bomb needs.
 
 Revision 5 (2026-12-02), signed off by the owner: P7, P8 and P10 were fixed (Urithiru #16, #17, #18), so their notes on the old code now say what the code does. P10's last bullet says which `ensure` it means. A10 narrows to containers without a pidfd.
 
@@ -107,7 +109,7 @@ Within a bounded time after `exec` or `exec_argv` returns `TimedOut` or `Cancell
 - a process the engine starts only after the cancel. This happens when the cancel arrives just after the exec request.
 
 *How the code meets it (since #16):*
-- The cleanup scans `/proc` until a pass finds nothing, so a process forked during a pass is found by the next one. Passes stop at 1,000.
+- The cleanup stops before it kills: SIGSTOP to each tagged process until a pass finds none running, then SIGKILL until none is left. A process forked during a pass is found by the next. A stopped process can't fork and keeps its pid, so under the container's pids limit even a fork bomb runs out. Each phase stops at 1,000 passes. Without a pids limit (Docker's default), a bomb is bounded only by the pid space or memory.
 - The cleanup first leaves a tombstone, and every exec checks for it before its command runs, so a command the engine starts after the cleanup never runs.
 - *Still true:* if the cleanup can't run (A9 fails), the in-container `timeout -s KILL` backstop only reaches `timeout`'s own process group.
 
@@ -306,9 +308,15 @@ Results, all in `scripts/check-veil.sh`:
 - **A finding.** A resume ignored a failed `podman start`. The mount check then couldn't run in the stopped container, read as unchecked, and the start returned `Ok` with the container stopped; `ensure` would "restore" it the same way. The mutant `StartUnchecked` (the old code) breaks P3. The driver now returns the error; the fake-engine test `a_resume_whose_start_fails_is_an_error` fails without the fix.
 - **A finding in the gate.** `check-veil.sh` found unproved goals with the pattern `[^✅]`, which in the container's C locale is a class of bytes; `❌` shares `✅`'s first byte, so a refuted goal passed there (on macOS's UTF-8 locale it worked). It hid one goal of the new invariants, fixed by adding `resume_has_saved`. The gate now compares fixed strings and fails on an error from `#check_invariants`. Rerun with the fix, every earlier result stands: the main model's 456 goals and `ProtocolProjects`' 22 are proved.
 
+**Simulation (2026-12-04).** Both simulations of the plan above are built.
+- **The driver** (`tests/sim.rs`). Two or three clients of one project, each a `Container` on its own thread, run starts (fresh or not), `ensure`, `remove_if_unused` and process restarts against an in-memory engine that this test binary serves (one or two engines), with the marker and its locks on a real filesystem. A seeded scheduler lets one engine call or operation happen at a time and injects engine restarts (mounts may be lost), stops, lost mounts and failed execs, runs and starts; a seed replays the same trace. The driver reports its lock, marker, session and decision steps (`urithiru::trace`); each is checked against the engine's true state as it happens: the ledger's obligations 1–5, 7 and 8, and P1, P2, P3, P4 and P12.
+- **Results.** No violation in 5,000 seeds: about 10,000 container runs and 11,000 resumes, with 4,500 engine faults, 1,700 failed execs and 3,500 failed runs or starts; every decision is reached (`RefuseBusy` 13 times). 300 seeds run in `cargo test` in about 5 s. Eight driver mutants each fail it (`scripts/sim-mutants.sh`). Not covered: a client crashing mid-start (the model has crashes); torn marker reads, which the atomic write rules out; concurrent execs with OOM kills (P10's S).
+- **The cleanup** (`tests/proc_sim.rs`). A model of the container's processes and of the scan as `PIDFD_SCAN` and `shell_scan` do it, one tick per step: a loop forking at every tick is cleared in a few passes, where one pass misses its forks; a wrapper started after the tombstone never runs; under fast pid reuse the pidfd scan never hits another process, and the shell fallback does (A10).
+- **A finding: a fork bomb defeated the scan.** When every process the command starts forks too, about once per pass or faster, no run cleared it within 1,000 passes, with or without a pids limit: each kill frees a pid the bomb refills, and a pass grows with the processes it scans. Both scans now stop first: SIGSTOP to each tagged process not already stopped until a pass finds none running, then SIGKILL until a pass finds none. A stopped process can't fork and keeps its pid, so under a pids limit the bomb runs out; in the model every case clears in 4–5 passes. New unit tests (Linux) clear a real fork bomb, capped by `ulimit -u`, with each scan within a 60 s deadline, and fail with the old one (both old scans were still running at the deadline); and kill a process that was already stopped, which the stop phase passes over.
+
 **Still to do:**
-- **Refinement:** done for the decisions (2026-12-02). `verification/refinement` proves that the model's `inspect`, mount-check and `leave` steps are exactly what the extracted `decide`, `after_resume` and `leave_removes` decide; eight mutants each break it. The driver's I/O around the decisions is still connected by review (ledger obligations 1–8).
-- **P7 and P10:** fixed (#16, #18), with P8 (#17); the process simulation planned above isn't built.
+- **Refinement:** done for the decisions (2026-12-02). `verification/refinement` proves that the model's `inspect`, mount-check and `leave` steps are exactly what the extracted `decide`, `after_resume` and `leave_removes` decide; eight mutants each break it. The driver's I/O around the decisions is connected by review and the driver simulation (ledger obligations 1–8), not by proof.
+- **P7 and P10:** fixed (#16, #18), with P8 (#17). The simulations are built, and the cleanup stops before it kills (2026-12-04; see above).
 - **P11 and engine restarts:** done (2026-12-03); see below.
 - **P5 and P6:** done (2026-12-03); see below.
 - **P3:** done (2026-12-04); see above.
