@@ -2625,10 +2625,16 @@ exit 0
 
     /// P7: a fork bomb, every process of which forks without end, is
     /// cleared: stopped processes can't fork. Bounded by a process limit
-    /// (bash's `ulimit -u`, a little above this user's processes), so the
-    /// test can't take the machine down; root ignores that limit, so it's
-    /// skipped as root. A scan that kills at once loses to it: each kill
-    /// frees a slot the bomb refills (`tests/proc_sim.rs`).
+    /// (bash's `ulimit -u`, a little above this user's processes); root
+    /// ignores that limit, so it's skipped as root. A scan that kills at once
+    /// loses to it: each kill frees a slot the bomb refills
+    /// (`tests/proc_sim.rs`).
+    ///
+    /// The tests that call this are ignored: `ulimit -u` caps the whole
+    /// user, so while the bomb runs nothing else of that user can fork. On a
+    /// CI runner that's the runner itself, and one run lost its runner.
+    /// `scripts/fork-bomb-tests.sh` runs them in a container with a pids
+    /// limit, as their own user.
     #[cfg(target_os = "linux")]
     fn a_fork_bomb_is_cleared(script: fn(&str) -> String) {
         use std::process::Command;
@@ -2669,12 +2675,14 @@ exit 0
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "a real fork bomb: run with scripts/fork-bomb-tests.sh"]
     fn the_pidfd_scan_clears_a_fork_bomb() {
         a_fork_bomb_is_cleared(pidfd_scan);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "a real fork bomb: run with scripts/fork-bomb-tests.sh"]
     fn the_shell_scan_clears_a_fork_bomb() {
         a_fork_bomb_is_cleared(shell_scan);
     }

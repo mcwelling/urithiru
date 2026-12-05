@@ -8,6 +8,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -16,6 +17,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets -- -D warnings
+
+  # The fork-bomb tests (P7), which `cargo test` skips: in a container with a
+  # pids limit, so the bomb can't starve the runner.
+  fork-bomb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: URITHIRU_ENGINE=docker scripts/fork-bomb-tests.sh
 
   # Builds the base and a profile layer on a real engine, on both
   # architectures, and checks the container works, including with no network.
