@@ -1,6 +1,8 @@
 # Spec: Urithiru container lifecycle and exec
 
-Status: **Revision 5. Sections 1 and 2 signed off by the owner on 2026-12-01; P12's wording broadened and re-signed on 2026-12-02; A17 added and signed off on 2026-12-02; revision 5 signed off on 2026-12-02.** Changes to sections 1 or 2 need a new sign-off, recorded here.
+Status: **Revision 6. Sections 1 and 2 signed off by the owner on 2026-12-01; P12's wording broadened and re-signed on 2026-12-02; A17 added and signed off on 2026-12-02; revision 5 signed off on 2026-12-02; revision 6 signed off on 2026-12-05.** Changes to sections 1 or 2 need a new sign-off, recorded here.
+
+Revision 6 (2026-12-05), signed off by the owner: P7's note now describes the stop-first cleanup, which the process simulation found a fork bomb needs.
 
 Revision 5 (2026-12-02), signed off by the owner: P7, P8 and P10 were fixed (Urithiru #16, #17, #18), so their notes on the old code now say what the code does. P10's last bullet says which `ensure` it means. A10 narrows to containers without a pidfd.
 
@@ -107,7 +109,7 @@ Within a bounded time after `exec` or `exec_argv` returns `TimedOut` or `Cancell
 - a process the engine starts only after the cancel. This happens when the cancel arrives just after the exec request.
 
 *How the code meets it (since #16):*
-- The cleanup scans `/proc` until a pass finds nothing, so a process forked during a pass is found by the next one. Passes stop at 1,000.
+- The cleanup stops before it kills: SIGSTOP to each tagged process until a pass finds none running, then SIGKILL until none is left. A process forked during a pass is found by the next. A stopped process can't fork and keeps its pid, so under the container's pids limit even a fork bomb runs out. Each phase stops at 1,000 passes. Without a pids limit (Docker's default), a bomb is bounded only by the pid space or memory.
 - The cleanup first leaves a tombstone, and every exec checks for it before its command runs, so a command the engine starts after the cleanup never runs.
 - *Still true:* if the cleanup can't run (A9 fails), the in-container `timeout -s KILL` backstop only reaches `timeout`'s own process group.
 
