@@ -7,10 +7,15 @@
 //!
 //! Modelled, as the code has them:
 //! - the pidfd scan (`PIDFD_SCAN`): list `/proc`, then for each pid open a
-//!   pidfd, read the pid's environment, and kill through the pidfd if it is
-//!   tagged; passes repeat until one finds nothing, at most 1,000;
-//! - the shell scan (`shell_scan`): read the start time, the environment,
-//!   the start time again, and kill the pid if the two agree;
+//!   pidfd, read the pid's environment (and state), and signal through the
+//!   pidfd if it is tagged. First SIGSTOP to each not already stopped,
+//!   until a pass finds none running; then SIGKILL, until a pass finds
+//!   none. Each phase stops at 1,000 passes;
+//! - the shell scan (`shell_scan`): the same phases, reading the start
+//!   time, the environment, the start time again, and signalling the pid
+//!   if the two agree;
+//! - for comparison, the pidfd scan as it was before it stopped first:
+//!   SIGKILL at once;
 //! - the tombstone: a command whose wrapper starts after the cleanup gives
 //!   up without running.
 //!
@@ -210,6 +215,12 @@ impl Ns {
         self.remove(pid);
     }
 
+    fn stop_pid(&mut self, pid: u32) {
+        if let Some(serial) = self.procs.get(&pid).map(|p| p.serial) {
+            self.stop_serial(serial);
+        }
+    }
+
     fn stop_serial(&mut self, serial: u64) {
         let Some(&pid) = self.by_serial.get(&serial) else { return };
         self.check_target(pid);
@@ -223,23 +234,46 @@ impl Ns {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scan {
-    /// `PIDFD_SCAN`, as the code has it.
+    /// `PIDFD_SCAN`, as the code has it: through a pidfd, SIGSTOP to each
+    /// tagged process not already stopped until a pass finds none running,
+    /// then SIGKILL to each until a pass finds none.
     Pidfd,
-    /// `shell_scan`, as the code has it.
+    /// `shell_scan`, as the code has it: the same two phases, by pid, with
+    /// the start time read before the environment and again before the
+    /// signal.
     Shell,
-    /// A pidfd scan that stops each tagged process (SIGSTOP) until a pass
-    /// finds none running, then kills them all: a stopped process can't
-    /// fork, and keeps its pid, so under a pids limit the command runs out
-    /// of pids to fork into.
-    StopFirst,
+    /// The pidfd scan before it stopped first: SIGKILL at once, until a
+    /// pass finds nothing.
+    KillOnly,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sig {
+    Stop,
+    Kill,
 }
 
 const PASSES: u32 = 1000;
 
-/// Run the cleanup; returns the passes it took. A storm that hasn't
-/// shrunk over 50 passes is given up on early (it is reported as not
-/// cleared), so a run stays short.
+/// Run the cleanup; returns the passes it took (both phases).
 fn cleanup(ns: &mut Ns, scan: Scan) -> u32 {
+    match scan {
+        Scan::KillOnly => phase(ns, scan, Sig::Kill),
+        _ => {
+            let stop = phase(ns, scan, Sig::Stop);
+            if stop >= PASSES {
+                return PASSES;
+            }
+            stop + phase(ns, scan, Sig::Kill)
+        }
+    }
+}
+
+/// One phase: repeat passes until one finds no tagged process to signal
+/// (when stopping, none running). A storm that hasn't shrunk over 50
+/// passes is given up on early (reported as 1,000 passes, not cleared), so
+/// a run stays short.
+fn phase(ns: &mut Ns, scan: Scan, sig: Sig) -> u32 {
     let mut passes = 0;
     let mut seen = Vec::new();
     while passes < PASSES {
@@ -252,52 +286,48 @@ fn cleanup(ns: &mut Ns, scan: Scan) -> u32 {
         let pids: Vec<u32> = ns.procs.keys().copied().collect();
         ns.tick();
         for pid in pids {
-            match scan {
-                Scan::Pidfd | Scan::StopFirst => {
-                    // pidfd_open: pins whichever process has the pid now.
-                    let Some(pinned) = ns.procs.get(&pid).map(|p| p.serial) else { continue };
-                    ns.tick();
-                    // /proc/<pid>/environ: whichever process has it now.
-                    let env = ns.procs.get(&pid).map(|p| (p.tag, p.stopped));
-                    ns.tick();
-                    if let Some((Some(TAG), stopped)) = env {
-                        if scan == Scan::Pidfd {
-                            found = true;
-                            ns.kill_serial(pinned);
-                        } else if !stopped {
-                            found = true;
-                            ns.stop_serial(pinned);
-                        }
-                        ns.tick();
+            if scan == Scan::Shell {
+                // The start time, then the environment and state.
+                let Some(a) = ns.procs.get(&pid).map(|p| p.serial) else { continue };
+                let stopped = ns.procs[&pid].stopped;
+                ns.tick();
+                let env = ns.procs.get(&pid).and_then(|p| p.tag);
+                ns.tick();
+                if env != Some(TAG) || (sig == Sig::Stop && stopped) {
+                    continue;
+                }
+                found = true;
+                // The start time again, then the signal, by pid.
+                let b = ns.procs.get(&pid).map(|p| p.serial);
+                ns.tick();
+                if b == Some(a) {
+                    match sig {
+                        Sig::Stop => ns.stop_pid(pid),
+                        Sig::Kill => ns.kill_pid(pid),
                     }
                 }
-                Scan::Shell => {
-                    let Some(a) = ns.procs.get(&pid).map(|p| p.serial) else { continue };
-                    ns.tick();
-                    let env = ns.procs.get(&pid).and_then(|p| p.tag);
-                    ns.tick();
-                    if env == Some(TAG) {
-                        found = true;
-                        let b = ns.procs.get(&pid).map(|p| p.serial);
-                        ns.tick();
-                        if b == Some(a) {
-                            ns.kill_pid(pid);
-                        }
-                        ns.tick();
-                    }
+                ns.tick();
+            } else {
+                // pidfd_open: pins whichever process has the pid now.
+                let Some(pinned) = ns.procs.get(&pid).map(|p| p.serial) else { continue };
+                ns.tick();
+                // /proc/<pid>/environ and stat: whichever process has it now.
+                let env = ns.procs.get(&pid).map(|p| (p.tag, p.stopped));
+                ns.tick();
+                let Some((Some(TAG), stopped)) = env else { continue };
+                if sig == Sig::Stop && stopped {
+                    continue;
                 }
+                found = true;
+                match sig {
+                    Sig::Stop => ns.stop_serial(pinned),
+                    Sig::Kill => ns.kill_serial(pinned),
+                }
+                ns.tick();
             }
         }
         if !found {
             break;
-        }
-    }
-    if scan == Scan::StopFirst {
-        // Nothing tagged runs: kill what was stopped.
-        let stopped: Vec<u64> = ns.procs.values().filter(|p| p.tag == Some(TAG)).map(|p| p.serial).collect();
-        for s in stopped {
-            ns.kill_serial(s);
-            ns.tick();
         }
     }
     passes
@@ -329,6 +359,11 @@ fn run(seed: u64, scan: Scan, fork: f64, limit: usize, bomb: bool, start: usize)
 #[test]
 fn forks_during_the_scan_are_found_by_a_later_pass() {
     for seed in 1..=200 {
+        for scan in [Scan::Pidfd, Scan::Shell, Scan::KillOnly] {
+            let o = run(seed, scan, 1.0, usize::MAX, false, 50);
+            assert_eq!(o.left, 0, "seed {seed}, {scan:?}: {} left after {} passes", o.left, o.passes);
+            assert!(o.passes >= 2);
+        }
         let o = run(seed, Scan::Pidfd, 1.0, usize::MAX, false, 50);
         assert_eq!(o.left, 0, "seed {seed}: {} left after {} passes", o.left, o.passes);
         assert!(o.passes >= 2);
@@ -425,7 +460,7 @@ fn a_fork_storm_against_the_pass_limit() {
     println!("fork chance per tick | scan | pids limit | passes (max over the seeds; 1000 = not cleared) | ticks (max) | runs with survivors");
     let mut table = BTreeMap::new();
     for &fork in &forks {
-        for scan in [Scan::Pidfd, Scan::StopFirst] {
+        for scan in [Scan::KillOnly, Scan::Pidfd, Scan::Shell] {
             for limit in [usize::MAX, 1024] {
                 let (mut passes, mut ticks, mut survived) = (0, 0, 0);
                 for seed in 1..=SEEDS {
@@ -441,16 +476,19 @@ fn a_fork_storm_against_the_pass_limit() {
             }
         }
     }
-    // Forking slower than a pass: the scan wins in a few passes.
-    assert_eq!(table[&(0.001f64.to_bits(), "Pidfd".into(), usize::MAX)].1, 0);
-    // Forking faster: the scan as the code has it loses, limit or not.
-    assert_eq!(table[&(0.2f64.to_bits(), "Pidfd".into(), usize::MAX)].1, SEEDS as usize);
-    assert_eq!(table[&(0.2f64.to_bits(), "Pidfd".into(), 1024)].1, SEEDS as usize);
-    // With a pids limit, stopping first always wins: stopped processes
-    // keep their pids, so the command runs out of pids to fork into.
+    // Forking slower than a pass: either scan wins in a few passes.
+    assert_eq!(table[&(0.001f64.to_bits(), "KillOnly".into(), usize::MAX)].1, 0);
+    // Forking faster: a scan that kills at once loses, limit or not.
+    assert_eq!(table[&(0.2f64.to_bits(), "KillOnly".into(), usize::MAX)].1, SEEDS as usize);
+    assert_eq!(table[&(0.2f64.to_bits(), "KillOnly".into(), 1024)].1, SEEDS as usize);
+    // The scans as the code has them stop first, and always win under a
+    // pids limit: stopped processes keep their pids, so the command runs
+    // out of pids to fork into.
     for &fork in &forks {
-        let (passes, survived) = table[&(fork.to_bits(), "StopFirst".into(), 1024)];
-        assert_eq!(survived, 0, "stop-first under a limit left survivors at fork chance {fork}");
-        assert!(passes < PASSES);
+        for scan in ["Pidfd", "Shell"] {
+            let (passes, survived) = table[&(fork.to_bits(), scan.into(), 1024)];
+            assert_eq!(survived, 0, "{scan} under a limit left survivors at fork chance {fork}");
+            assert!(passes < PASSES);
+        }
     }
 }
