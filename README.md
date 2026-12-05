@@ -8,7 +8,9 @@ It began as the container layer of [Syl](https://github.com/mcwelling/Sylphrena)
 
 ## Status
 
-Early. The library is what Syl uses in production. The toolchain work (giving each project the right languages and libraries) is planned; see [docs/roadmap.html](docs/roadmap.html).
+The library is what Syl uses in production. The toolchain roadmap ([docs/roadmap.html](docs/roadmap.html)) is done: pinned, reproducible images; runtimes shared across projects; system packages and devcontainer.json; the command line and MCP server; `env check`; and baking.
+
+The container lifecycle and command cleanup are verified against a written spec ([docs/spec.md](docs/spec.md)), with proofs, simulations and real-engine tests; [Verification](#verification) below summarises it, and [docs/ledger.md](docs/ledger.md) records what is proved, what is only tested and what is assumed.
 
 ## Command line and MCP
 
@@ -164,8 +166,14 @@ When a client is done, `Container::remove_if_unused` ends its session and remove
 
 ## How commands run
 
-- Each command gets `URITHIRU_EXEC=<tag>` in its environment. On a timeout or cancel, every process in the container with that tag is killed, including ones that left the command's process group (`setsid`, test harnesses, background servers). Each command also runs under `timeout -s KILL` in the container as a backstop.
+- Each command gets `URITHIRU_EXEC=<tag>` in its environment. On a timeout or cancel, every process in the container with that tag is stopped, then killed, including ones that left the command's process group (`setsid`, test harnesses, background servers):
+  - The cleanup scans `/proc` and sends SIGSTOP to each tagged process until a pass finds none running, then SIGKILL until none is left. A stopped process can't fork and keeps its pid, so even a fork bomb runs out under the container's pids limit (Podman's default is 2048; Docker sets none).
+  - It kills through a pidfd opened before it reads the process's environment, so a pid reused mid-scan is never hit. Without python3 3.9+ in the image, it falls back to a shell scan that checks the start time, which narrows that window but doesn't close it.
+  - It leaves a tombstone that every exec checks before its command runs, so a command the engine starts only after the cancel never runs.
+  - Each command also runs under `timeout -s KILL` in the container as a backstop.
+- A command that finishes normally keeps whatever it started: a server it launched stays running.
 - stdout and stderr are drained together, so a chatty command can't deadlock on a full pipe.
+- Out-of-memory kills are counted per command: a kill is reported only to commands that were running when it happened.
 - `memory = "auto"` gives the container 75% of what the engine has (its VM's, on macOS), and `CARGO_BUILD_JOBS`, `MAKEFLAGS` and `CMAKE_BUILD_PARALLEL_LEVEL` are set so parallel builds fit in that memory.
 
 ## Engines
@@ -193,6 +201,33 @@ A container is recreated when anything it was created with changes: its image, m
 On a host enforcing SELinux (Fedora, RHEL and the like), a container can't read a bind mount whose files aren't labelled for containers, whatever their owner. There, Urithiru mounts the project with `:z`, a shared label, since several sessions may share one container. Other mounts are relabelled only if their `Mount` asks (`Relabel::Shared` or `Relabel::Private`), because relabelling changes the host files' labels: never do it to a home directory or `~/.ssh`, whose labels the host's own tools rely on. Mount a copy instead.
 
 Detection reads `/sys/fs/selinux/enforce`. `URITHIRU_SELINUX=1` or `0`, or `Container::with_selinux`, overrides it, for example for an engine on another host. Podman's VM on macOS doesn't need it.
+
+## Verification
+
+Several harnesses share one container, and a wrong decision deletes a user's container state, so the lifecycle is held to a formal bar. [docs/spec.md](docs/spec.md) states the properties (P1–P13) and the assumptions they need, signed off by the owner; nothing downstream changes them. In brief:
+
+| Layer | Where | What it shows |
+|---|---|---|
+| Protocol model | `verification/veil` (Veil) | The lifecycle design, model-checked with every fix removed in turn (each mutant breaks its property). P1–P4, P11 and P12 are inductive invariants for any number of clients, and the SMT proofs are rebuilt and checked by Lean's kernel. |
+| Core proofs | `crates/urithiru-core` → `verification/aeneas` (Aeneas) | The pure decision functions, the name hash and the OOM arithmetic, extracted to Lean and proved. |
+| Refinement | `verification/refinement` | The extracted decisions are exactly the model's steps. |
+| Driver simulation | `tests/sim.rs` | Several clients against an in-memory engine with engine faults and client crashes mid-operation, checking the driver's obligations and P1–P4 and P12 on every trace. Eight driver mutants (`scripts/sim-mutants.sh`) each fail it. |
+| Process simulation | `tests/proc_sim.rs` | The exec cleanup under forks, late starts and pid reuse (P7, P8). |
+| Real engines | `tests/real_engine.rs`, `scripts/fork-bomb-tests.sh` | Podman and Docker, in CI. |
+
+What isn't proved: the driver's I/O sequence (simulated and reviewed), the cleanup (simulated and tested), and pid reuse without a pidfd. [docs/ledger.md](docs/ledger.md) lists every gap and the trusted base.
+
+### Running the checks
+
+```sh
+cargo test --all-targets                    # unit tests and both simulations
+URITHIRU_REAL_ENGINE=podman cargo test --test real_engine -- --ignored --nocapture
+scripts/fork-bomb-tests.sh                  # real fork bombs, in a container with a pids limit
+scripts/sim-mutants.sh                      # each driver mutant must fail the simulation
+scripts/proofs-in-container.sh              # Aeneas, Veil and refinement gates
+```
+
+The proof gates need only Podman or Docker: they run in a container holding the pinned toolchain (`verification/toolchain/Containerfile`). The first run builds Veil from source and takes over an hour; later runs reuse its volumes. CI runs them weekly, by hand, and on pull requests that touch what they check (`.github/workflows/proofs.yml`).
 
 ## Requirements
 

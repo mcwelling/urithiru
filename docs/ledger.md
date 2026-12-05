@@ -1,8 +1,8 @@
 # Coverage ledger: Urithiru's container lifecycle
 
-What is proved, what is only tested, and what is assumed, per property of [`spec.md`](spec.md) (revision 5). Measured against the previous bar (unit tests and a few real-engine tests), not against perfection: this is not a claim that the lifecycle is bug-free.
+What is proved, what is only tested, and what is assumed, per property of [`spec.md`](spec.md) (revision 6). Measured against the previous bar (unit tests and a few real-engine tests), not against perfection: this is not a claim that the lifecycle is bug-free.
 
-As of 2026-12-04.
+As of 2026-12-05.
 
 ## How the layers connect
 
@@ -89,7 +89,7 @@ These are what the proofs assume of the code around the core functions (`decide`
 - **Every lifecycle property is modelled.** (P5 and P6 are single decisions, carried by theorems instead. Engine restarts are covered: every start, `ensure` after a restart included, ends the client's own session under the start lock, and a restart's lost mounts and failing execs are actions; a stopped container keeps its id, label and marker, so nothing else in the decision changes.)
 - **P8 without python3.** In an image with no python3 3.9+, PID reuse is narrowed, not ruled out (A10).
 - **P7 under a fork bomb without a pids limit.** The stop-first scan is bounded by the pids the bomb can take: the container's pids limit (Podman sets 2048 by default; Docker sets none), or else the kernel's pid space or the container's memory.
-- **Not in CI:** the Aeneas, Veil and refinement gates take about 30 minutes together, too slow for every PR. They run locally (`scripts/verify-aeneas.sh`, `scripts/check-veil.sh`, `scripts/verify-refinement.sh`), either with the correctness toolchain installed or, with only Podman or Docker, in a container holding the pinned toolchain (`scripts/proofs-in-container.sh`, built from `verification/toolchain/Containerfile`). The container's first run builds Veil from source and takes over an hour; later runs reuse its volumes. In the container the Veil modules are checked one at a time, since all three at once need more than 7 GB.
+- **Not on every PR:** the Aeneas, Veil and refinement gates take about 30 minutes together warm, and about an hour cold, too slow for every PR. CI runs them weekly, by hand, and on pull requests that touch what they check (`.github/workflows/proofs.yml`, on a 16 GB runner with the container capped at 12 GB). They also run locally (`scripts/verify-aeneas.sh`, `scripts/check-veil.sh`, `scripts/verify-refinement.sh`), either with the correctness toolchain installed or, with only Podman or Docker, in a container holding the pinned toolchain (`scripts/proofs-in-container.sh`, built from `verification/toolchain/Containerfile`). The container's first run builds Veil from source and takes over an hour; later runs reuse its volumes. In the container the Veil modules are checked one at a time, since all three at once need more than 7 GB.
 
 ## Trusted base
 
