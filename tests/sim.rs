@@ -15,6 +15,13 @@
 //! container, a lost mount, or a failed exec. So a seed gives one
 //! interleaving, and a failure names the seed that reproduces it.
 //!
+//! A client can also crash in the middle of an operation: at one of its
+//! steps, or at an engine call (before or after the engine acts). Its thread
+//! then unwinds, which closes its lock files as a process's death would, and
+//! its process is replaced by a new one, which goes on with the script. A
+//! crashed client's later engine calls (while it unwinds) fail and do
+//! nothing.
+//!
 //! The driver reports its steps (`urithiru::trace`). Each run's trace is
 //! checked as it happens, against the engine's true state:
 //! - the ledger's obligations 1–5, 7 and 8 (locks, sessions, the marker,
@@ -213,7 +220,12 @@ struct Client {
     /// started it.
     disturbed: bool,
     wrote_marker: bool,
+    /// The client has crashed, and its thread is unwinding.
+    crashed: bool,
 }
+
+/// What a crashing client's thread unwinds with.
+struct Crash;
 
 struct World {
     rng: Rng,
@@ -230,6 +242,10 @@ struct World {
     faults_left: u32,
     /// Failed engine calls (exec, run, start) still to inject.
     fails_left: u32,
+    /// Client crashes still to inject.
+    crashes_left: u32,
+    /// A crashed client whose thread hasn't yet closed all its files.
+    dying: Option<usize>,
     trace: Vec<String>,
     violations: Vec<String>,
     counts: Stats,
@@ -609,6 +625,9 @@ impl World {
     }
 
     fn end(&mut self, k: usize, op: Op, result: &Result<(), String>) {
+        if self.clients[k].crashed {
+            return self.crashed(k);
+        }
         let shown = format!("{result:?}").replace(&self.name, "<name>");
         self.note(format!("c{k} ends {op:?}: {shown}"));
         let c = self.clients[k].clone();
@@ -651,6 +670,34 @@ impl World {
             }
         }
         self.clients[k].op = None;
+    }
+
+    /// Marks client `k` as crashing: it does nothing more, and its thread
+    /// unwinds at its next step or when its operation returns.
+    fn crash(&mut self, k: usize, at: &str) {
+        self.crashes_left -= 1;
+        self.counts.crashes += 1;
+        self.clients[k].crashed = true;
+        self.dying = Some(k);
+        self.note(format!("-- c{k} crashes {at}"));
+        // The process is dead from here, its start lock with it. (The real
+        // lock frees as its thread unwinds, and a client waiting for it may
+        // take it then; if it didn't free, that client would block and the
+        // run stick.)
+        if self.clients[k].holds_lock {
+            self.clients[k].holds_lock = false;
+            self.lock_holder = None;
+        }
+    }
+
+    /// A crashed client's thread has unwound and its `Container` is gone, so
+    /// its lock files are closed: its process is dead. A new one takes over.
+    fn crashed(&mut self, k: usize) {
+        self.dropped(k);
+        self.dying = None;
+        let c = &mut self.clients[k];
+        c.crashed = false;
+        c.op = None;
     }
 
     fn dropped(&mut self, k: usize) {
@@ -696,6 +743,7 @@ struct Stats {
     runs: u64,
     resumes: u64,
     removals: u64,
+    crashes: u64,
     decisions: BTreeMap<String, u64>,
     oks: BTreeMap<String, u64>,
     errs: BTreeMap<String, u64>,
@@ -705,7 +753,7 @@ impl Stats {
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "seeds": 1, "faults": self.faults, "failed_execs": self.failed_execs, "failed_runs": self.failed_runs, "runs": self.runs,
-            "resumes": self.resumes, "removals": self.removals,
+            "resumes": self.resumes, "removals": self.removals, "crashes": self.crashes,
             "decisions": self.decisions, "oks": self.oks, "errs": self.errs,
         })
     }
@@ -719,6 +767,7 @@ impl Stats {
         self.runs += n("runs");
         self.resumes += n("resumes");
         self.removals += n("removals");
+        self.crashes += n("crashes");
         for (m, key) in [(&mut self.decisions, "decisions"), (&mut self.oks, "oks"), (&mut self.errs, "errs")] {
             for (k, x) in v[key].as_object().into_iter().flatten() {
                 *m.entry(k.clone()).or_insert(0) += x.as_u64().unwrap_or(0);
@@ -729,7 +778,7 @@ impl Stats {
 
 impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "sim: {} seeds; {} faults, {} failed execs, {} failed runs or starts; {} runs, {} resumes, {} removals", self.seeds, self.faults, self.failed_execs, self.failed_runs, self.runs, self.resumes, self.removals)?;
+        writeln!(f, "sim: {} seeds; {} faults, {} failed execs, {} failed runs or starts; {} runs, {} resumes, {} removals; {} crashes", self.seeds, self.faults, self.failed_execs, self.failed_runs, self.runs, self.resumes, self.removals, self.crashes)?;
         writeln!(f, "sim: decisions {:?}", self.decisions)?;
         write!(f, "sim: ok {:?}; errors {:?}", self.oks, self.errs)
     }
@@ -751,13 +800,47 @@ thread_local! {
 }
 
 fn on_step(step: &Step) {
-    CURRENT.with(|c| {
-        if let Some((sh, k)) = c.borrow().as_ref() {
-            let mut w = sh.world.lock().unwrap();
-            w.step(*k, step);
-            sh.cv.notify_all();
+    let crash = CURRENT.with(|c| {
+        let c = c.borrow();
+        let Some((sh, k)) = c.as_ref() else { return false };
+        let mut w = sh.world.lock().unwrap();
+        if w.clients[*k].crashed {
+            // Already dead, but its thread runs on to its next step (a crash
+            // at an engine call) or unwinds. Its later engine calls fail. A
+            // marker it wrote is on disk, so the world records it; its lock
+            // and session files close as it unwinds, before anyone else acts.
+            if let Step::MarkerWrite(e, id) = step {
+                w.note(format!("c{k} (dead) {step:?}"));
+                w.marker = Some((*e, id.clone()));
+            }
+            return !std::thread::panicking();
         }
+        // A process's death frees its start lock and its session together,
+        // but a crashed thread frees the start lock as it unwinds and its
+        // session after. So a client that gets the start lock waits here,
+        // before it can probe, until the dying one is gone.
+        if matches!(step, Step::LockGot) {
+            while w.dying.is_some() {
+                w = sh.cv.wait(w).unwrap();
+            }
+        }
+        // The step has happened (each is reported after its effect); a
+        // crash comes just after it. Not in the release, which runs as a
+        // crash unwinds.
+        w.step(*k, step);
+        let crash = !std::thread::panicking()
+            && !matches!(step, Step::LockRelease | Step::LockWait)
+            && w.crashes_left > 0
+            && w.rng.chance(40);
+        if crash {
+            w.crash(*k, &format!("after {step:?}"));
+        }
+        sh.cv.notify_all();
+        crash
     });
+    if crash {
+        std::panic::resume_unwind(Box::new(Crash));
+    }
 }
 
 fn simulate(seed: u64) -> RunResult {
@@ -791,6 +874,7 @@ fn simulate(seed: u64) -> RunResult {
             started: false,
             disturbed: false,
             wrote_marker: false,
+            crashed: false,
         });
         let len = 2 + rng.below(4);
         let mut script: Vec<Op> = (0..len)
@@ -818,6 +902,8 @@ fn simulate(seed: u64) -> RunResult {
         next_id: 0,
         faults_left: 4,
         fails_left: 3,
+        crashes_left: 2,
+        dying: None,
         trace: Vec::new(),
         violations: Vec::new(),
         counts: Stats::default(),
@@ -844,6 +930,13 @@ fn simulate(seed: u64) -> RunResult {
                 let k = v["client"].as_u64().unwrap() as usize;
                 let args = v["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
                 let mut w = sh.world.lock().unwrap();
+                if w.clients[k].crashed {
+                    // A dead process's call: it never reaches the engine.
+                    drop(w);
+                    let mut s = s;
+                    let _ = writeln!(s, "{}", serde_json::json!({ "code": 125, "out": "", "err": "crashed\n" }));
+                    continue;
+                }
                 w.status[k] = Status::AtEngine(s, args);
                 sh.cv.notify_all();
             }
@@ -884,20 +977,33 @@ fn simulate(seed: u64) -> RunResult {
                     }
                     sh.world.lock().unwrap().begin(k, op);
                     let quiet = |_: &str| {};
-                    let result = match op {
-                        Op::Start { fresh } => c.as_ref().unwrap().start_or_resume(fresh, &quiet),
-                        Op::Ensure => c.as_ref().unwrap().ensure(&quiet).map(|_| ()),
-                        Op::Leave => c.as_ref().unwrap().remove_if_unused().map(|_| ()),
-                        Op::Restart | Op::End => {
-                            c = None;
-                            sh.world.lock().unwrap().dropped(k);
-                            if op == Op::Restart {
-                                c = Some(make());
-                            }
-                            Ok(())
+                    let ctr = c.as_ref();
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                        Op::Start { fresh } => ctr.unwrap().start_or_resume(fresh, &quiet),
+                        Op::Ensure => ctr.unwrap().ensure(&quiet).map(|_| ()),
+                        Op::Leave => ctr.unwrap().remove_if_unused().map(|_| ()),
+                        Op::Restart | Op::End => Ok(()),
+                    }));
+                    let result = match run {
+                        Ok(r) => r.map_err(|e| e.to_string()),
+                        Err(p) if p.is::<Crash>() => Err("crashed".into()),
+                        Err(p) => std::panic::resume_unwind(p),
+                    };
+                    if sh.world.lock().unwrap().clients[k].crashed {
+                        // The process dies, closing its lock files, and a
+                        // new one takes its place.
+                        drop(c.take());
+                        sh.world.lock().unwrap().end(k, op, &result);
+                        c = Some(make());
+                        continue;
+                    }
+                    if matches!(op, Op::Restart | Op::End) {
+                        c = None;
+                        sh.world.lock().unwrap().dropped(k);
+                        if op == Op::Restart {
+                            c = Some(make());
                         }
                     }
-                    .map_err(|e| e.to_string());
                     sh.world.lock().unwrap().end(k, op, &result);
                 }
                 let mut w = sh.world.lock().unwrap();
@@ -912,15 +1018,17 @@ fn simulate(seed: u64) -> RunResult {
     loop {
         let mut w = sh.world.lock().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut stuck = false;
         while !w.quiescent() {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 w.violation("stuck: no client reached a waiting point in 30 s".into());
+                stuck = true;
                 break;
             }
             w = sh.cv.wait_timeout(w, left).unwrap().0;
         }
-        if w.all_done() || !w.violations.is_empty() && w.violations[0].starts_with("stuck") {
+        if w.all_done() || stuck {
             break;
         }
         steps += 1;
@@ -948,7 +1056,21 @@ fn simulate(seed: u64) -> RunResult {
                 if fail {
                     w.fails_left -= 1;
                 }
-                let (code, out, err) = w.engine_call(k, &args, fail);
+                // A crash at the call: before the engine acts, or after.
+                let crash = if w.crashes_left > 0 && w.rng.chance(15) { Some(w.rng.chance(500)) } else { None };
+                let (code, out, err) = match crash {
+                    Some(false) => {
+                        let call = short(&a).replace(&w.name, "<name>");
+                        w.crash(k, &format!("before `{call}`"));
+                        (125, String::new(), "crashed\n".to_string())
+                    }
+                    Some(true) => {
+                        let r = w.engine_call(k, &args, fail);
+                        w.crash(k, "after that call");
+                        r
+                    }
+                    None => w.engine_call(k, &args, fail),
+                };
                 drop(w);
                 let rep = serde_json::json!({ "code": code, "out": out, "err": err });
                 let _ = writeln!(s, "{rep}");
