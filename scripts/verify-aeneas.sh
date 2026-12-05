@@ -12,9 +12,11 @@ cd verification/aeneas
 $ROOT/scripts/link-mathlib.sh >/dev/null
 LOG=$ROOT/target/aeneas.log
 lake build > $LOG 2>&1 || { tail -30 $LOG; exit 1; }
-# Lean words the warning "declaration uses 'sorry'" or, as 4.35 does, with
-# backticks; match either.
-has_sorry() { grep -qE "declaration uses .sorry." $1 }
+# Lean warns "declaration uses 'sorry'", but the wording drifts: 4.35 quotes
+# it with backticks, and under `set_option pp.proofs false` (as in
+# Refinement/Steps.lean) the sorry is printed as `⋯`. So match the warning,
+# not the word: Lean prints "declaration uses" for nothing else.
+has_sorry() { grep -qE "declaration uses " $1 }
 if has_sorry $LOG; then print -u2 "sorry found; see $LOG"; exit 1; fi
 if grep -nE '^\s*axiom ' Core/*.lean; then print -u2 "an axiom is declared in the proofs"; exit 1; fi
 # Every theorem's axioms, as printed by Proofs.lean, must be the standard three.

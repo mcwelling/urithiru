@@ -14,9 +14,11 @@ $ROOT/scripts/link-refinement.sh >/dev/null
 cd verification/refinement
 LOG=$ROOT/target/refinement.log; mkdir -p ${LOG:h}
 lake build > $LOG 2>&1 || { grep -E '^error' $LOG | head -20; exit 1; }
-# Lean words the warning "declaration uses 'sorry'" or, as 4.35 does, with
-# backticks; match either.
-has_sorry() { grep -qE "declaration uses .sorry." $1 }
+# Lean warns "declaration uses 'sorry'", but the wording drifts: 4.35 quotes
+# it with backticks, and under `set_option pp.proofs false` (as in
+# Refinement/Steps.lean) the sorry is printed as `⋯`. So match the warning,
+# not the word: Lean prints "declaration uses" for nothing else.
+has_sorry() { grep -qE "declaration uses " $1 }
 if has_sorry $LOG; then print -u2 "sorry found; see $LOG"; exit 1; fi
 if grep -nE '^\s*axiom ' Refinement/*.lean Refinement.lean; then print -u2 "an axiom is declared in the proofs"; exit 1; fi
 python3 - $LOG <<'PY'
@@ -64,8 +66,9 @@ for m in $mutants; do
 done
 
 # Gate mutant: a stray sorry'd theorem, which no #print axioms line covers,
-# must still fail the gate (Lean 4.35 changed the warning's quotes, and the
-# old check matched nothing).
+# must still fail the gate (Lean 4.35 changed the warning's quotes, and here
+# pp.proofs false prints the sorry as `⋯`; each time the old check matched
+# nothing).
 cp $ROOT/target/Generated.lean.orig $GEN  # the last code mutant is still in place
 print '\ntheorem gate_mutant_sorry : (1 : Nat) = 2 := by sorry' >> $PROOFS
 lake build Refinement > $ROOT/target/gate-mutant.log 2>&1 || { print -u2 "the gate mutant broke the build; see target/gate-mutant.log"; exit 1; }
