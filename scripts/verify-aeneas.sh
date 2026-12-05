@@ -12,7 +12,10 @@ cd verification/aeneas
 $ROOT/scripts/link-mathlib.sh >/dev/null
 LOG=$ROOT/target/aeneas.log
 lake build > $LOG 2>&1 || { tail -30 $LOG; exit 1; }
-if grep -q "declaration uses 'sorry'" $LOG; then print -u2 "sorry found; see $LOG"; exit 1; fi
+# Lean words the warning "declaration uses 'sorry'" or, as 4.35 does, with
+# backticks; match either.
+has_sorry() { grep -qE "declaration uses .sorry." $1 }
+if has_sorry $LOG; then print -u2 "sorry found; see $LOG"; exit 1; fi
 if grep -nE '^\s*axiom ' Core/*.lean; then print -u2 "an axiom is declared in the proofs"; exit 1; fi
 # Every theorem's axioms, as printed by Proofs.lean, must be the standard three.
 python3 - $LOG <<'PY'
@@ -32,7 +35,9 @@ PY
 # Mutants: each breaks a property the proofs state, so a proof must fail.
 GEN=$ROOT/verification/aeneas/Core/Generated.lean
 cp $GEN $ROOT/target/Generated.lean.orig
-trap 'cp $ROOT/target/Generated.lean.orig $GEN' EXIT
+PROOFS=$ROOT/verification/aeneas/Core/Proofs.lean
+cp $PROOFS $ROOT/target/${PROOFS:t}.orig
+trap 'cp $ROOT/target/Generated.lean.orig $GEN; cp $ROOT/target/${PROOFS:t}.orig $PROOFS' EXIT
 mutants=(
   'legacy removes any project (P5)|else core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 source project|else ok true'
   'legacy removes after a failed inspect (P5)|if inspected|if true'
@@ -50,6 +55,16 @@ for m in $mutants; do
     { print -u2 "mutant broke the build, not a proof: $name; see target/aeneas-mutant.log"; exit 1; }
   print "mutant killed: $name"
 done
+
+# Gate mutant: a stray sorry'd theorem, which no #print axioms line covers,
+# must still fail the gate (Lean 4.35 changed the warning's quotes, and the
+# old check matched nothing).
+cp $ROOT/target/Generated.lean.orig $GEN  # the last code mutant is still in place
+print '\ntheorem gate_mutant_sorry : (1 : Nat) = 2 := by sorry' >> $PROOFS
+lake build > $ROOT/target/gate-mutant.log 2>&1 || { print -u2 "the gate mutant broke the build; see target/gate-mutant.log"; exit 1; }
+has_sorry $ROOT/target/gate-mutant.log || { print -u2 "gate mutant survived: the sorry check missed a stray sorry"; exit 1; }
+cp $ROOT/target/${PROOFS:t}.orig $PROOFS
+print "gate mutant killed: a stray sorry"
 cp $ROOT/target/Generated.lean.orig $GEN
 lake build > /dev/null 2>&1
 print "aeneas gate: ok"

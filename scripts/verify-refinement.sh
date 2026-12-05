@@ -14,7 +14,10 @@ $ROOT/scripts/link-refinement.sh >/dev/null
 cd verification/refinement
 LOG=$ROOT/target/refinement.log; mkdir -p ${LOG:h}
 lake build > $LOG 2>&1 || { grep -E '^error' $LOG | head -20; exit 1; }
-if grep -q "declaration uses 'sorry'" $LOG; then print -u2 "sorry found; see $LOG"; exit 1; fi
+# Lean words the warning "declaration uses 'sorry'" or, as 4.35 does, with
+# backticks; match either.
+has_sorry() { grep -qE "declaration uses .sorry." $1 }
+if has_sorry $LOG; then print -u2 "sorry found; see $LOG"; exit 1; fi
 if grep -nE '^\s*axiom ' Refinement/*.lean Refinement.lean; then print -u2 "an axiom is declared in the proofs"; exit 1; fi
 python3 - $LOG <<'PY'
 import re, sys
@@ -35,7 +38,9 @@ PY
 # refusals drive the model alike, so swapping within them is not a mutant.)
 GEN=$ROOT/verification/aeneas/Core/Generated.lean
 cp $GEN $ROOT/target/Generated.lean.orig
-trap 'cp $ROOT/target/Generated.lean.orig $GEN' EXIT
+PROOFS=$ROOT/verification/refinement/Refinement/Steps.lean
+cp $PROOFS $ROOT/target/${PROOFS:t}.orig
+trap 'cp $ROOT/target/Generated.lean.orig $GEN; cp $ROOT/target/${PROOFS:t}.orig $PROOFS' EXIT
 mutants=(
   'adopt removes|then ok Decision.Adopt|then ok Decision.Recreate'
   'fresh under a session removes|then ok Decision.RefuseFresh|then ok Decision.Recreate'
@@ -57,6 +62,16 @@ for m in $mutants; do
     { print -u2 "mutant broke the build, not the proof: $name; see target/refinement-mutant.log"; exit 1; }
   print "mutant killed: $name"
 done
+
+# Gate mutant: a stray sorry'd theorem, which no #print axioms line covers,
+# must still fail the gate (Lean 4.35 changed the warning's quotes, and the
+# old check matched nothing).
+cp $ROOT/target/Generated.lean.orig $GEN  # the last code mutant is still in place
+print '\ntheorem gate_mutant_sorry : (1 : Nat) = 2 := by sorry' >> $PROOFS
+lake build Refinement > $ROOT/target/gate-mutant.log 2>&1 || { print -u2 "the gate mutant broke the build; see target/gate-mutant.log"; exit 1; }
+has_sorry $ROOT/target/gate-mutant.log || { print -u2 "gate mutant survived: the sorry check missed a stray sorry"; exit 1; }
+cp $ROOT/target/${PROOFS:t}.orig $PROOFS
+print "gate mutant killed: a stray sorry"
 cp $ROOT/target/Generated.lean.orig $GEN
 lake build Refinement > /dev/null 2>&1
 print "refinement gate: ok"
