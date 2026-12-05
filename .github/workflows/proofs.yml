@@ -1,0 +1,40 @@
+# The proof gates: Aeneas (the extracted core), Veil (the protocol model)
+# and the refinement between them. They take too long for every PR (a cold
+# run builds Veil and its dependencies from scratch, well over an hour), so
+# they run weekly, on PRs that touch what they check, and by hand. They run
+# in the pinned toolchain container (scripts/proofs-in-container.sh).
+name: Proofs
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/urithiru-core/**"
+      - "verification/**"
+      - "scripts/verify-*.sh"
+      - "scripts/check-veil.sh"
+      - "scripts/link-*.sh"
+      - "scripts/extract-lean.sh"
+      - "scripts/proofs-in-container.sh"
+      - ".github/workflows/proofs.yml"
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      # The builds need 10-15 GB besides the image; the runner's image
+      # leaves less than that free.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+      - name: Install zsh
+        run: sudo apt-get update -q && sudo apt-get install -y -q zsh
+      # The runner has 16 GB; the Veil modules are checked one at a time.
+      - name: Run the gates
+        run: URITHIRU_PROOFS_ENGINE=docker URITHIRU_PROOFS_MEMORY=12g scripts/proofs-in-container.sh
